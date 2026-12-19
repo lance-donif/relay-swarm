@@ -238,8 +238,45 @@ export class RelaySwarmScheduler {
     return root;
   }
 
+  private makeTreeWritable(targetPath: string): void {
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(targetPath);
+    } catch {
+      return;
+    }
+    if (stat.isSymbolicLink()) {
+      return;
+    }
+    if (stat.isDirectory()) {
+      try {
+        fs.chmodSync(targetPath, 0o700);
+      } catch {
+        // Best effort before listing/removing
+      }
+      let entries: string[];
+      try {
+        entries = fs.readdirSync(targetPath);
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        this.makeTreeWritable(path.join(targetPath, entry));
+      }
+    } else if (stat.isFile()) {
+      try {
+        fs.chmodSync(targetPath, 0o600);
+      } catch {
+        // Best effort before removing
+      }
+    }
+  }
+
   private safeWipeDir(dirPath: string): void {
     try {
+      if (fs.existsSync(dirPath)) {
+        this.makeTreeWritable(dirPath);
+      }
       fs.rmSync(dirPath, { recursive: true, force: true });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -428,64 +465,74 @@ export class RelaySwarmScheduler {
       const candidateFiles = readArtifactFiles(workspaceDir, this.config.artifactPaths);
       const diffSummary = computeSimpleDiffSummary(baselineFiles, candidateFiles);
 
+      const abortedOrWiped = wiped || timedOut || controller.signal.aborted;
+
       // Isolated objective evaluation outside the worker workspace
-      let evalResult: EvalResult;
-      try {
-        evalResult = await runIsolatedEval({
-          evalCommand: this.config.evalCommand,
-          workspaceDir,
-          artifactPaths: this.config.artifactPaths,
-          timeoutMs: this.config.legTimeoutMs,
-        });
-      } catch (err) {
-        evalResult = {
-          score: Number.NaN,
-          rawOutput: '',
-          stderr: err instanceof Error ? err.message : String(err),
-          durationMs: Date.now() - startMs,
-          exitCode: -1,
-          tampered: false,
-          error: err instanceof Error ? err.message : String(err),
-        };
-      }
-
-      const tampered = evalResult.tampered;
-      const currentBest = this.store.getBest();
-      const evalValid = !tampered && Number.isFinite(evalResult.score);
-
+      let evalResult: EvalResult | null = null;
+      let tampered = false;
+      let evalValid = false;
       let publishedArtifact: ArtifactSnapshot | null = null;
-      const improved =
-        evalValid &&
-        (currentBest === null || isBetterScore(evalResult.score, currentBest.score, this.config.direction));
 
-      if (improved) {
+      if (!abortedOrWiped) {
         try {
-          publishedArtifact = this.store.publish({
-            legId,
-            workerId,
-            parentArtifactId: sampled?.id ?? null,
-            score: evalResult.score,
-            sourceDir: workspaceDir,
+          evalResult = await runIsolatedEval({
+            evalCommand: this.config.evalCommand,
+            workspaceDir,
             artifactPaths: this.config.artifactPaths,
-            architectureTag: outcome.architectureTag,
+            timeoutMs: this.config.legTimeoutMs,
           });
-
-          if (this.config.allow_peer_chat) {
-            this.pushPeerMessage({
-              id: crypto.randomUUID(),
-              fromWorkerId: workerId,
-              toWorkerId: 'broadcast',
-              legId,
-              content: `New best score ${evalResult.score} (tag: ${outcome.architectureTag ?? 'default'})`,
-              timestamp: new Date().toISOString(),
-            });
-          }
         } catch (err) {
-          process.stderr.write(
-            `[relay-swarm] Warning: failed to publish improved artifact for ${legId}: ${
-              err instanceof Error ? err.message : String(err)
-            }\n`,
-          );
+          evalResult = {
+            score: Number.NaN,
+            rawOutput: '',
+            stderr: err instanceof Error ? err.message : String(err),
+            durationMs: Date.now() - startMs,
+            exitCode: -1,
+            tampered: false,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+
+        tampered = evalResult.tampered;
+        const currentBest = this.store.getBest();
+        evalValid =
+          evalResult.exitCode === 0 &&
+          !tampered &&
+          Number.isFinite(evalResult.score);
+
+        const improved =
+          evalValid &&
+          (currentBest === null || isBetterScore(evalResult.score, currentBest.score, this.config.direction));
+
+        if (improved) {
+          try {
+            publishedArtifact = this.store.publish({
+              legId,
+              workerId,
+              parentArtifactId: sampled?.id ?? null,
+              score: evalResult.score,
+              sourceDir: workspaceDir,
+              artifactPaths: this.config.artifactPaths,
+              architectureTag: outcome.architectureTag,
+            });
+
+            if (this.config.allow_peer_chat) {
+              this.pushPeerMessage({
+                id: crypto.randomUUID(),
+                fromWorkerId: workerId,
+                toWorkerId: 'broadcast',
+                legId,
+                content: `New best score ${evalResult.score} (tag: ${outcome.architectureTag ?? 'default'})`,
+                timestamp: new Date().toISOString(),
+              });
+            }
+          } catch (err) {
+            process.stderr.write(
+              `[relay-swarm] Warning: failed to publish improved artifact for ${legId}: ${
+                err instanceof Error ? err.message : String(err)
+              }\n`,
+            );
+          }
         }
       }
 
@@ -512,7 +559,7 @@ export class RelaySwarmScheduler {
         evalResult,
         judgeDecision: lastJudgeDecision,
         costUsd,
-        finalScore: evalValid ? evalResult.score : null,
+        finalScore: evalValid && evalResult !== null ? evalResult.score : null,
         improved: publishedArtifact !== null,
         wiped,
         tampered,

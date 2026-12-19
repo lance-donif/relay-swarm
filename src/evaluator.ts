@@ -241,20 +241,39 @@ export function parseScore(rawOutput: string): number | null {
     }
   }
 
-  // 2. Match last SCORE=N.
-  const equalsMatches = [...trimmed.matchAll(/\bSCORE\s*=\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g)];
-  const lastEquals = equalsMatches[equalsMatches.length - 1]?.[1];
-  if (lastEquals !== undefined) {
-    const value = Number(lastEquals);
-    if (Number.isFinite(value)) return value;
+  // 2 & 3. Match SCORE=N and score: N (case-insensitive) by last occurrence position in stdout.
+  let bestMatchIndex = -1;
+  let bestMatchValue: number | null = null;
+  let bestMatchIsEquals = false;
+
+  for (const match of trimmed.matchAll(/\bSCORE\s*=\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g)) {
+    const rawNum = match[1];
+    const index = match.index;
+    if (rawNum === undefined || index === undefined) continue;
+    const value = Number(rawNum);
+    if (!Number.isFinite(value)) continue;
+    if (index > bestMatchIndex || (index === bestMatchIndex && !bestMatchIsEquals)) {
+      bestMatchIndex = index;
+      bestMatchValue = value;
+      bestMatchIsEquals = true;
+    }
   }
 
-  // 3. Match last score: N (case-insensitive).
-  const colonMatches = [...trimmed.matchAll(/\bscore\s*:\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/gi)];
-  const lastColon = colonMatches[colonMatches.length - 1]?.[1];
-  if (lastColon !== undefined) {
-    const value = Number(lastColon);
-    if (Number.isFinite(value)) return value;
+  for (const match of trimmed.matchAll(/\bscore\s*:\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/gi)) {
+    const rawNum = match[1];
+    const index = match.index;
+    if (rawNum === undefined || index === undefined) continue;
+    const value = Number(rawNum);
+    if (!Number.isFinite(value)) continue;
+    if (index > bestMatchIndex) {
+      bestMatchIndex = index;
+      bestMatchValue = value;
+      bestMatchIsEquals = false;
+    }
+  }
+
+  if (bestMatchValue !== null) {
+    return bestMatchValue;
   }
 
   // 4. Final standalone numeric line.
@@ -384,25 +403,39 @@ export async function runIsolatedEval(params: IsolatedEvalParams): Promise<EvalR
       let settled = false;
       let killTimer: ReturnType<typeof setTimeout> | null = null;
 
+      const isPosix = process.platform !== "win32";
       const child = spawn("sh", ["-c", evalCommand], {
         cwd: evalDir!,
         env: execEnv,
         stdio: ["ignore", "pipe", "pipe"],
+        detached: isPosix,
       });
+
+      const killProcessTree = (signal: NodeJS.Signals): void => {
+        if (child.pid !== undefined && isPosix) {
+          try {
+            process.kill(-child.pid, signal);
+            return;
+          } catch (err) {
+            const code = (err as NodeJS.ErrnoException).code;
+            if (code === "ESRCH") return;
+          }
+        }
+        try {
+          child.kill(signal);
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException).code;
+          if (code === "ESRCH") return;
+        }
+      };
 
       const timer = setTimeout(() => {
         timedOut = true;
-        try {
-          child.kill("SIGTERM");
-        } catch {
-          // Process may already be exiting.
-        }
+        killProcessTree("SIGTERM");
+        child.stdout?.destroy();
+        child.stderr?.destroy();
         killTimer = setTimeout(() => {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // Process already exited.
-          }
+          killProcessTree("SIGKILL");
         }, KILL_GRACE_MS);
       }, timeoutMs);
 
@@ -448,10 +481,18 @@ export async function runIsolatedEval(params: IsolatedEvalParams): Promise<EvalR
       error = `Evaluation timed out after ${timeoutMs}ms.`;
     }
 
-    const parsedScore = parseScore(execResult.stdout);
-    const score = parsedScore !== null ? parsedScore : Number.NaN;
-    if (!error && parsedScore === null) {
-      error = "Could not parse numeric score from evaluator output.";
+    let score: number;
+    if (execResult.exitCode !== 0) {
+      score = Number.NaN;
+      if (!error) {
+        error = `Evaluation command exited with non-zero status ${execResult.exitCode}.`;
+      }
+    } else {
+      const parsedScore = parseScore(execResult.stdout);
+      score = parsedScore !== null ? parsedScore : Number.NaN;
+      if (!error && parsedScore === null) {
+        error = "Could not parse numeric score from evaluator output.";
+      }
     }
 
     return {

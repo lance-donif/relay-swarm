@@ -138,10 +138,20 @@ export class RelayLogger {
     if (content.trim().length === 0) return [];
 
     const entries: LegLogEntry[] = [];
+    let skippedLines = 0;
     for (const line of content.split(/\r?\n/)) {
       const trimmed = line.trim();
       if (trimmed.length === 0) continue;
-      entries.push(JSON.parse(trimmed) as LegLogEntry);
+      try {
+        entries.push(JSON.parse(trimmed) as LegLogEntry);
+      } catch {
+        skippedLines += 1;
+      }
+    }
+    if (skippedLines > 0) {
+      process.stderr.write(
+        `[RelayLogger] Skipped ${skippedLines} corrupted JSONL line(s) in ${this.logFilePath}\n`,
+      );
     }
     return entries;
   }

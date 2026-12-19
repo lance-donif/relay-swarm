@@ -173,23 +173,53 @@ export class HeuristicStallJudge implements JudgeBackend {
 }
 
 /**
- * Extract and validate a JudgeDecision JSON payload from raw model output.
+ * Extract all balanced top-level `{...}` object candidates from arbitrary text,
+ * respecting JSON string literals and backslash escapes.
  */
-function parseModelVerdict(raw: string): JudgeDecision | null {
-  let candidate = raw.trim();
-  const fenceMatch = candidate.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenceMatch?.[1] !== undefined) {
-    candidate = fenceMatch[1].trim();
+function extractBalancedObjects(text: string): Array<{ text: string; endIndex: number }> {
+  const candidates: Array<{ text: string; endIndex: number }> = [];
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      if (depth > 0) inString = true;
+    } else if (ch === "{") {
+      if (depth === 0) start = i;
+      depth += 1;
+    } else if (ch === "}") {
+      if (depth > 0) {
+        depth -= 1;
+        if (depth === 0 && start !== -1) {
+          candidates.push({ text: text.slice(start, i + 1), endIndex: i + 1 });
+          start = -1;
+        }
+      }
+    }
   }
 
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(candidate);
-  } catch {
-    return null;
-  }
+  return candidates;
+}
 
-  if (!parsed || typeof parsed !== "object") return null;
+/**
+ * Validate a parsed JSON value as a JudgeDecision payload.
+ */
+function validateDecisionPayload(parsed: unknown): JudgeDecision | null {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
   const obj = parsed as Record<string, unknown>;
   const verdict = obj.verdict;
   const reason = obj.reason;
@@ -212,6 +242,46 @@ function parseModelVerdict(raw: string): JudgeDecision | null {
     confidence: Math.max(0, Math.min(1, confidence)),
     shouldWipe: typedVerdict !== "continue",
   };
+}
+
+/**
+ * Extract and validate a JudgeDecision JSON payload from raw model output.
+ * Collects all fenced JSON blocks and balanced `{...}` object candidates from prose,
+ * returning the last candidate (by end position) that passes schema validation.
+ */
+function parseModelVerdict(raw: string): JudgeDecision | null {
+  const candidates: Array<{ text: string; endIndex: number }> = [];
+
+  for (const match of raw.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+    const inner = match[1];
+    const startIndex = match.index;
+    if (inner !== undefined && startIndex !== undefined) {
+      candidates.push({
+        text: inner.trim(),
+        endIndex: startIndex + match[0].length,
+      });
+    }
+  }
+
+  for (const objCandidate of extractBalancedObjects(raw)) {
+    candidates.push(objCandidate);
+  }
+
+  candidates.sort((a, b) => a.endIndex - b.endIndex);
+
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    const candidate = candidates[i];
+    if (candidate === undefined) continue;
+    try {
+      const parsed: unknown = JSON.parse(candidate.text);
+      const validated = validateDecisionPayload(parsed);
+      if (validated !== null) return validated;
+    } catch {
+      // Ignore invalid JSON candidate and continue checking earlier candidates.
+    }
+  }
+
+  return null;
 }
 
 /**

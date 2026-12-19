@@ -6,7 +6,8 @@
   "scripts": {
     "test": "bun test",
     "mcp": "bun run src/mcp-server.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "verify:dynamic": "bun run ./scripts/verify-dynamic.ts"
   },
   "engines": {
     "bun": ">=1.0.0",

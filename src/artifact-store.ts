@@ -272,7 +272,22 @@ export class ArtifactStore {
         : {}),
     };
 
-    this.history.push(snapshot);
+    // Reload disk state before mutating history so concurrent ArtifactStore instances
+    // sharing storeDir do not overwrite each other's published snapshots.
+    const priorInMemory = [...this.history];
+    if (existsSync(this.poolPath)) {
+      this.reload();
+    }
+    const seenIds = new Set(this.history.map((s) => s.id));
+    for (const existing of priorInMemory) {
+      if (!seenIds.has(existing.id)) {
+        this.history.push(existing);
+        seenIds.add(existing.id);
+      }
+    }
+    if (!seenIds.has(snapshot.id)) {
+      this.history.push(snapshot);
+    }
     this.recomputeIndex();
     this.persistIndex();
     return snapshot;

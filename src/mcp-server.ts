@@ -118,8 +118,45 @@ function writeResponse(response: JsonRpcResponse): void {
   process.stdout.write(`${JSON.stringify(response)}\n`);
 }
 
+function makeTreeWritable(targetPath: string): void {
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(targetPath);
+  } catch {
+    return;
+  }
+  if (stat.isSymbolicLink()) {
+    return;
+  }
+  if (stat.isDirectory()) {
+    try {
+      fs.chmodSync(targetPath, 0o700);
+    } catch {
+      // Best effort before listing/removing
+    }
+    let entries: string[];
+    try {
+      entries = fs.readdirSync(targetPath);
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      makeTreeWritable(path.join(targetPath, entry));
+    }
+  } else if (stat.isFile()) {
+    try {
+      fs.chmodSync(targetPath, 0o600);
+    } catch {
+      // Best effort before removing
+    }
+  }
+}
+
 function safeWipeDir(dirPath: string): void {
   try {
+    if (fs.existsSync(dirPath)) {
+      makeTreeWritable(dirPath);
+    }
     fs.rmSync(dirPath, { recursive: true, force: true });
   } catch (err) {
     logError(`Failed to wipe workspace ${dirPath}: ${err instanceof Error ? err.message : String(err)}`);
@@ -177,6 +214,17 @@ class RelayMcpServerState {
       this.config.seed,
     );
     this.logger = new RelayLogger(this.dataDir);
+    this.totalLegs = 0;
+    this.legCounter = 0;
+    this.spentBudgetUsd = 0;
+    this.activeLegs.clear();
+  }
+
+  private isOwnedWorkspaceDir(workspaceDir: string): boolean {
+    const workspacesRoot = path.resolve(this.dataDir, 'workspaces');
+    const resolvedTarget = path.resolve(workspaceDir);
+    const rel = path.relative(workspacesRoot, resolvedTarget);
+    return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
   }
 
   private getStopFlagPath(): string {
@@ -425,8 +473,20 @@ class RelayMcpServerState {
 
     let wiped = false;
     let judgeDecision: JudgeDecision | null = null;
+    const isOwnedWorkspace = record !== undefined || this.isOwnedWorkspaceDir(workspaceDir);
 
     try {
+      const target: TargetAssignment = record?.target ?? {
+        workerId: 0,
+        legIndex: this.legCounter,
+        baselineScore: 0,
+        targetScore: 0,
+        aggressiveness: this.config.targetAggressiveness,
+        profile: 'balanced',
+        direction: this.config.direction,
+        rationale: 'external leg commit',
+      };
+
       const baselineFiles = record
         ? record.baselineFiles
         : (() => {
@@ -435,6 +495,41 @@ class RelayMcpServerState {
           })();
       const candidateFiles = readArtifactFiles(workspaceDir, this.config.artifactPaths);
       const diffSummary = computeSimpleDiffSummary(baselineFiles, candidateFiles);
+
+      if (this.isStopRequested()) {
+        this.spentBudgetUsd += costUsd;
+        const entry: LegLogEntry = {
+          legId: legId || 'external',
+          legIndex: record?.legIndex ?? this.legCounter,
+          workerId: record?.workerId ?? 0,
+          parentArtifactId: record?.parentArtifactId ?? null,
+          publishedArtifactId: null,
+          backtracked: record?.backtracked ?? false,
+          peerChatEnabled: this.config.allow_peer_chat,
+          diffSummary,
+          target,
+          evalResult: null,
+          judgeDecision: null,
+          costUsd,
+          finalScore: null,
+          improved: false,
+          wiped: true,
+          tampered: false,
+          startedAt: record?.startedAt ?? new Date().toISOString(),
+          finishedAt: new Date().toISOString(),
+          durationMs: record ? Date.now() - record.startMs : 0,
+          status: 'aborted',
+        };
+
+        this.logger.append(entry);
+        return {
+          entry,
+          evalResult: null,
+          publishedArtifact: null,
+          improved: false,
+          error: 'stop_requested',
+        };
+      }
 
       if (observations.length > 0 && record) {
         judgeDecision = await this.judge.evaluate(
@@ -457,7 +552,10 @@ class RelayMcpServerState {
       this.spentBudgetUsd += costUsd;
       const tampered = evalResult.tampered;
       const currentBest = this.store.getBest();
-      const evalValid = !tampered && Number.isFinite(evalResult.score);
+      const evalValid =
+        evalResult.exitCode === 0 &&
+        !tampered &&
+        Number.isFinite(evalResult.score);
 
       let publishedArtifact = null;
       const improved =
@@ -475,17 +573,6 @@ class RelayMcpServerState {
           architectureTag,
         });
       }
-
-      const target: TargetAssignment = record?.target ?? {
-        workerId: 0,
-        legIndex: this.legCounter,
-        baselineScore: 0,
-        targetScore: 0,
-        aggressiveness: this.config.targetAggressiveness,
-        profile: 'balanced',
-        direction: this.config.direction,
-        rationale: 'external leg commit',
-      };
 
       const entry: LegLogEntry = {
         legId: legId || 'external',
@@ -516,7 +603,9 @@ class RelayMcpServerState {
       if (record) {
         this.activeLegs.delete(record.legId);
       }
-      safeWipeDir(workspaceDir);
+      if (isOwnedWorkspace) {
+        safeWipeDir(workspaceDir);
+      }
     }
   }
 }
@@ -739,9 +828,9 @@ export function startMcpServer(initialDataDir?: string): void {
     const trimmed = line.trim();
     if (!trimmed) return;
 
-    let parsed: JsonRpcRequest;
+    let parsedUnknown: unknown;
     try {
-      parsed = JSON.parse(trimmed) as JsonRpcRequest;
+      parsedUnknown = JSON.parse(trimmed);
     } catch {
       writeResponse({
         jsonrpc: '2.0',
@@ -751,6 +840,21 @@ export function startMcpServer(initialDataDir?: string): void {
       return;
     }
 
+    if (
+      parsedUnknown === null ||
+      typeof parsedUnknown !== 'object' ||
+      Array.isArray(parsedUnknown) ||
+      typeof (parsedUnknown as Record<string, unknown>).method !== 'string'
+    ) {
+      writeResponse({
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32600, message: 'Invalid Request' },
+      });
+      return;
+    }
+
+    const parsed = parsedUnknown as JsonRpcRequest;
     void handleRequest(parsed).catch((err) => {
       logError(`Unhandled request error: ${err instanceof Error ? err.message : String(err)}`);
     });
