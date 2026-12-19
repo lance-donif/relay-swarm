@@ -148,6 +148,20 @@ export function sameEntryPath(
     : normalizedLeft === normalizedRight;
 }
 
+function fileUrlToPlatformPath(url: string, platform: NodeJS.Platform): string {
+  const converted = platform === 'win32'
+    ? fileURLToPath(url, { windows: true })
+    : fileURLToPath(url);
+  if (platform !== 'win32') {
+    return converted;
+  }
+  // Bun on POSIX may ignore `{ windows: true }` and return `/C:/...` with forward slashes.
+  const withoutLeadingSlash = /^\/[A-Za-z]:[\\/]/.test(converted)
+    ? converted.slice(1)
+    : converted;
+  return withoutLeadingSlash.replaceAll('/', '\\');
+}
+
 /**
  * Detect direct execution without URL.pathname: fileURLToPath preserves
  * Windows drive letters and decodes percent-encoded characters correctly.
@@ -165,17 +179,13 @@ export function isDirectEntrypoint(
     if (bunMain === metaUrl) {
       return true;
     }
-    const modulePath = platform === 'win32'
-      ? fileURLToPath(metaUrl, { windows: true })
-      : fileURLToPath(metaUrl);
+    const modulePath = fileUrlToPlatformPath(metaUrl, platform);
     if (argvEntry && sameEntryPath(modulePath, argvEntry, platform)) {
       return true;
     }
     if (bunMain) {
       const bunPath = bunMain.startsWith('file://')
-        ? (platform === 'win32'
-          ? fileURLToPath(bunMain, { windows: true })
-          : fileURLToPath(bunMain))
+        ? fileUrlToPlatformPath(bunMain, platform)
         : bunMain;
       if (sameEntryPath(modulePath, bunPath, platform)) {
         return true;

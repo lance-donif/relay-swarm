@@ -403,7 +403,7 @@ describe('Codex lifecycle hook contract', () => {
           expect(posixTarget).toBeDefined();
           expect(windowsTarget).toBeDefined();
           expect(path.resolve(posixTarget!)).toBe(HOOK_SCRIPT);
-          expect(path.resolve(windowsTarget!)).toBe(HOOK_SCRIPT);
+          expect(path.resolve(windowsTarget!.replaceAll('\\', '/'))).toBe(HOOK_SCRIPT);
           expect(fs.statSync(HOOK_SCRIPT).isFile()).toBe(true);
         }
       }

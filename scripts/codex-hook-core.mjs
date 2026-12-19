@@ -287,7 +287,7 @@ function commandBasename(token) {
 }
 
 function isOptionToken(token) {
-  return typeof token === 'string' && (token.startsWith('-') || /^\/[a-z?]/i.test(token));
+  return typeof token === 'string' && (token.startsWith('-') || /^\/[a-z?]{1,2}$/i.test(token));
 }
 
 function positionalArgs(tokens) {

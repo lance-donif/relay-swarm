@@ -304,10 +304,22 @@ function isPidAlive(pid: number): boolean {
   if (!Number.isFinite(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
-    return true;
   } catch (err) {
     return (err as NodeJS.ErrnoException).code === 'EPERM';
   }
+  if (process.platform === 'linux') {
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const closeParen = stat.lastIndexOf(')');
+      if (closeParen >= 0) {
+        const state = stat.slice(closeParen + 1).trimStart()[0];
+        if (state === 'Z') return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 function readPid(pathToPid: string): number | null {
