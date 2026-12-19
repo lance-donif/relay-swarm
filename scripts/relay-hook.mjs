@@ -10,11 +10,23 @@
  * Native Antigravity hook schema:
  *   PreToolUse block -> {"decision": "deny", "reason": "..."}
  *   Stop reminder    -> {"decision": "continue", "reason": "..."}
- *   Stop anti-loop   -> {} when continuationActive === true
+ *   Stop anti-loop   -> {} when continuation/stop-hook active flag is true
  *   --legacy-decision emits "block" instead of "deny" / "continue".
  */
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ACTIVE_LEG_STATE_FILENAME = 'active-legs.json';
+const ACTIVE_LEG_SHARD_RE = /^active-legs\.[0-9a-f-]{36}\.json$/i;
+const STOP_FLAG_FILENAME = 'stop.flag';
+const UNEXPANDED_VAR_RE = /\$\{[^}]+\}/;
+
+const SNAPSHOT_DENY_REASON =
+  'Relay Swarm artifact store (snapshots/ and pool.json) is strictly read-only to tools. Materialize a clean workspace leg and commit through relay_commit_leg instead.';
+const ACTIVE_LEG_STOP_REASON =
+  'Relay Swarm still has an active leg and no stop.flag is set. Commit or stop the active leg via relay_commit_leg / relay_stop before finishing.';
 
 const WRITE_TOOLS = new Set([
   'write_file',
@@ -26,8 +38,37 @@ const WRITE_TOOLS = new Set([
   'multi_replace_file_content',
 ]);
 
+const SHELL_TOOLS = new Set([
+  'run_command',
+  'bash',
+  'shell',
+  'terminal',
+  'exec_command',
+]);
+
+const REDIRECTION_OPS = new Set(['>', '>>', '>|']);
+const SEGMENT_OPS = new Set([';', '&&', '||', '|', '&', '(', ')', '\n', '\r']);
+const SHELL_COMMANDS = new Set(['bash', 'sh', 'zsh', 'dash', 'fish', 'cmd', 'powershell', 'pwsh']);
+const SHELL_COMMAND_FLAGS = new Set(['-c', '/c', '-command', '-encodedcommand', '-file']);
+const CHANGE_DIR_COMMANDS = new Set(['cd', 'chdir', 'set-location', 'sl', 'pushd']);
+const MOVE_COMMANDS = new Set(['mv', 'move', 'rename', 'ren', 'move-item', 'mi', 'rename-item', 'rni']);
+const DELETE_COMMANDS = new Set([
+  'rm', 'rmdir', 'rd', 'del', 'erase', 'unlink', 'remove-item', 'ri',
+]);
+const COPY_COMMANDS = new Set(['cp', 'copy', 'xcopy', 'install', 'copy-item', 'cpi']);
+const CREATE_COMMANDS = new Set(['touch', 'mkdir', 'md', 'new-item', 'ni']);
+const CONTENT_COMMANDS = new Set([
+  'set-content', 'sc', 'add-content', 'ac', 'out-file', 'clear-content', 'clc',
+]);
+const META_COMMANDS = new Set(['truncate', 'tee', 'chmod', 'chown', 'attrib', 'icacls', 'ln']);
+const WRITE_API_PATTERN = /(?:\b(?:writeFile(?:Sync)?|appendFile(?:Sync)?|rmSync|rmdirSync|unlinkSync|renameSync|copyFileSync|createWriteStream|write_text|write_bytes|writeTextFile)\b|shutil\.(?:rmtree|move|copy2?)|os\.(?:remove|unlink|rename|replace)|set-content|add-content|out-file|remove-item|copy-item|move-item|new-item|clear-content|\[(?:system\.)?io\.file\]::(?:write|delete|move|copy|append)|open\s*\([^)]*['"](?:w|a|x|wb|ab|w\+)['"])/i;
+
+function diagnostic(message) {
+  process.stderr.write(`[relay-swarm-hook] ${message}\n`);
+}
+
 function respond(obj) {
-  process.stdout.write(`${JSON.stringify(obj)}\n`);
+  fs.writeSync(1, `${JSON.stringify(obj)}\n`);
   process.exit(0);
 }
 
@@ -47,118 +88,733 @@ function hasLegacyDecisionFlag(argv) {
   return argv.includes('--legacy-decision');
 }
 
+function readEnv(env, name) {
+  if (!env || typeof env !== 'object') return undefined;
+  if (Object.prototype.hasOwnProperty.call(env, name)) return env[name];
+  const lower = name.toLowerCase();
+  for (const key of Object.keys(env)) {
+    if (key.toLowerCase() === lower) return env[key];
+  }
+  return undefined;
+}
+
+function resolveDataDir(env = process.env, homeDir = os.homedir()) {
+  for (const name of ['RELAY_SWARM_DATA_DIR', 'PLUGIN_DATA']) {
+    const value = readEnv(env, name);
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (trimmed.length > 0 && !UNEXPANDED_VAR_RE.test(trimmed)) {
+        return path.resolve(trimmed);
+      }
+    }
+  }
+  return path.resolve(homeDir, '.relay-swarm');
+}
+
 function readStdinJson() {
+  let raw = '';
   try {
-    const raw = fs.readFileSync(0, 'utf8').trim();
-    if (!raw) return null;
+    raw = fs.readFileSync(0, 'utf8').trim();
+  } catch (err) {
+    diagnostic(`Failed to read stdin: ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
+  if (!raw) {
+    diagnostic('Ignoring empty hook input');
+    return null;
+  }
+  try {
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? parsed : null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      diagnostic('Ignoring non-object hook input');
+      return null;
+    }
+    return parsed;
+  } catch (err) {
+    diagnostic(`Ignoring malformed JSON input: ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
+}
+
+function comparisonPath(targetPath) {
+  const resolved = path.resolve(targetPath);
+  return process.platform === 'win32'
+    ? resolved.replaceAll('/', '\\').toLowerCase()
+    : resolved;
+}
+
+function isPathInside(root, candidate) {
+  const rootNorm = comparisonPath(root);
+  const candidateNorm = comparisonPath(candidate);
+  const rel = path.relative(rootNorm, candidateNorm);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function canonicalizeExistingPrefix(targetPath) {
+  let current = path.resolve(targetPath);
+  const missing = [];
+  for (let depth = 0; depth < 256; depth++) {
+    try {
+      const real = fs.realpathSync.native
+        ? fs.realpathSync.native(current)
+        : fs.realpathSync(current);
+      return path.resolve(real, ...missing.reverse());
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) break;
+      missing.push(path.basename(current));
+      current = parent;
+    }
+  }
+  return path.resolve(targetPath);
+}
+
+function matchesGenericRelaySnapshotPattern(targetPath) {
+  const normalized = path.resolve(targetPath).replaceAll('\\', '/').toLowerCase();
+  if (/(^|\/)\.relay-swarm\/snapshots(\/|$)/.test(normalized)) return true;
+  if (/(^|\/)relay-swarm\/.*\/snapshots(\/|$)/.test(normalized)) return true;
+  if (/(^|\/)snapshots(\/|$)/.test(normalized) && /relay[-_]swarm/i.test(normalized)) return true;
+  const segments = normalized.split('/').filter(Boolean);
+  const hasRelayRoot = segments.some(
+    (segment) => segment === '.relay-swarm' || segment === 'relay-swarm' || segment === 'relay_swarm',
+  );
+  if (hasRelayRoot && segments.includes('snapshots')) return true;
+  return false;
+}
+
+function isProtectedPath(targetPath, dataDir) {
+  if (typeof targetPath !== 'string' || targetPath.trim().length === 0) return false;
+  if (targetPath.includes('\0')) return false;
+
+  let resolved;
+  let storeRoot;
+  try {
+    resolved = path.resolve(targetPath);
+    storeRoot = path.join(path.resolve(dataDir), 'store');
+  } catch {
+    return false;
+  }
+
+  if (isPathInside(storeRoot, resolved)) return true;
+  try {
+    const canonicalStore = canonicalizeExistingPrefix(storeRoot);
+    const canonicalTarget = canonicalizeExistingPrefix(resolved);
+    if (isPathInside(canonicalStore, canonicalTarget)) return true;
+  } catch {
+    // Fall through to lexical/generic checks.
+  }
+
+  return matchesGenericRelaySnapshotPattern(resolved);
+}
+
+function expandEnvironment(token, env) {
+  let out = token;
+  out = out.replace(/%([^%]+)%/g, (match, name) => {
+    const value = readEnv(env, String(name));
+    return typeof value === 'string' ? value : match;
+  });
+  out = out.replace(/\$env:([A-Za-z_][A-Za-z0-9_]*)/gi, (match, name) => {
+    const value = readEnv(env, String(name));
+    return typeof value === 'string' ? value : match;
+  });
+  out = out.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (match, name) => {
+    const value = readEnv(env, String(name));
+    return typeof value === 'string' ? value : match;
+  });
+  out = out.replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (match, name) => {
+    const upper = String(name).toUpperCase();
+    if (!['HOME', 'USERPROFILE', 'PWD', 'TMPDIR', 'TEMP', 'TMP', 'PLUGIN_DATA', 'RELAY_SWARM_DATA_DIR'].includes(upper)) {
+      return match;
+    }
+    const value = readEnv(env, String(name));
+    return typeof value === 'string' ? value : match;
+  });
+  const homeDir = readEnv(env, 'HOME') || os.homedir();
+  if (out === '~') {
+    out = homeDir;
+  } else if (out.startsWith('~/') || out.startsWith('~\\')) {
+    out = path.join(homeDir, out.slice(2));
+  }
+  return out;
+}
+
+function resolvePathToken(rawToken, cwd, env) {
+  if (typeof rawToken !== 'string') return null;
+  let token = rawToken.trim();
+  if (!token) return null;
+  if (
+    token.length >= 2 &&
+    ((token.startsWith('"') && token.endsWith('"')) ||
+      (token.startsWith("'") && token.endsWith("'")))
+  ) {
+    token = token.slice(1, -1);
+  }
+  if (!token) return null;
+  if (token.startsWith('file:')) {
+    try {
+      return fileURLToPath(new URL(token));
+    } catch {
+      try {
+        return fileURLToPath(token);
+      } catch {
+        // Fall back to ordinary path handling.
+      }
+    }
+  }
+  token = expandEnvironment(token, env);
+  try {
+    return path.resolve(cwd, token);
   } catch {
     return null;
   }
 }
 
-function extractTargetPaths(payload) {
-  const input =
+function tokenizeShell(input) {
+  const tokens = [];
+  let current = '';
+  let quote = null;
+  const flush = () => {
+    if (current.length > 0) {
+      tokens.push(current);
+      current = '';
+    }
+  };
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    const next = input[i + 1];
+    if (quote) {
+      if (ch === quote) {
+        quote = null;
+        continue;
+      }
+      if (quote === '"' && ch === '\\' && next === '"') {
+        current += '"';
+        i++;
+        continue;
+      }
+      current += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '\\' && next !== undefined && (/\s/.test(next) || ';|&<>()'.includes(next))) {
+      current += next;
+      i++;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      flush();
+      continue;
+    }
+    if (ch === '>') {
+      flush();
+      if (next === '>' || next === '|') {
+        tokens.push(ch + next);
+        i++;
+      } else {
+        tokens.push('>');
+      }
+      continue;
+    }
+    if (ch === '<') {
+      flush();
+      if (next === '<') {
+        tokens.push('<<');
+        i++;
+      } else {
+        tokens.push('<');
+      }
+      continue;
+    }
+    if (ch === '|') {
+      flush();
+      if (next === '|') {
+        tokens.push('||');
+        i++;
+      } else {
+        tokens.push('|');
+      }
+      continue;
+    }
+    if (ch === '&') {
+      flush();
+      if (next === '&') {
+        tokens.push('&&');
+        i++;
+      } else {
+        tokens.push('&');
+      }
+      continue;
+    }
+    if (ch === ';' || ch === '\n' || ch === '\r' || ch === '(' || ch === ')') {
+      flush();
+      tokens.push(ch);
+      continue;
+    }
+    current += ch;
+  }
+  flush();
+  return tokens;
+}
+
+function commandBasename(token) {
+  if (typeof token !== 'string') return '';
+  const normalized = token.replaceAll('\\', '/');
+  const base = normalized.slice(normalized.lastIndexOf('/') + 1).toLowerCase();
+  return base.replace(/\.(?:exe|cmd|bat|com)$/i, '');
+}
+
+function isOptionToken(token) {
+  return typeof token === 'string' && (token.startsWith('-') || /^\/[a-z?]{1,2}$/i.test(token));
+}
+
+function positionalArgs(tokens) {
+  return tokens.filter(
+    (token) => !isOptionToken(token) && !SEGMENT_OPS.has(token) && !REDIRECTION_OPS.has(token),
+  );
+}
+
+function isCandidateProtected(candidate, state) {
+  const resolved = resolvePathToken(candidate, state.cwd, state.env);
+  return Boolean(resolved && isProtectedPath(resolved, state.dataDir));
+}
+
+function extractRedirectionTargets(segment) {
+  const targets = [];
+  for (let i = 0; i < segment.length - 1; i++) {
+    if (!REDIRECTION_OPS.has(segment[i])) continue;
+    const next = segment[i + 1];
+    if (!next || SEGMENT_OPS.has(next) || REDIRECTION_OPS.has(next) || next.startsWith('&')) continue;
+    targets.push(next);
+  }
+  return targets;
+}
+
+function collectPowerShellPathTargets(command, args) {
+  const targets = [];
+  const pathFlags = new Set(['-path', '-literalpath', '-filepath', '-destination']);
+  for (let i = 0; i < args.length; i++) {
+    if (pathFlags.has(args[i].toLowerCase()) && args[i + 1]) {
+      targets.push(args[i + 1]);
+      i++;
+    }
+  }
+  if (targets.length > 0) return targets;
+  const positionals = positionalArgs(args);
+  if (command === 'copy-item' || command === 'cpi') {
+    return positionals.length > 0 ? [positionals[positionals.length - 1]] : [];
+  }
+  if (
+    command === 'set-content' || command === 'sc' ||
+    command === 'add-content' || command === 'ac' ||
+    command === 'out-file' || command === 'clear-content' || command === 'clc' ||
+    command === 'new-item' || command === 'ni' ||
+    command === 'move-item' || command === 'mi' ||
+    command === 'rename-item' || command === 'rni'
+  ) {
+    return positionals.length > 0 ? [positionals[0]] : [];
+  }
+  return positionals;
+}
+
+function rawFallbackWritesProtected(rawCommand, state) {
+  if (!WRITE_API_PATTERN.test(rawCommand)) return false;
+  const candidates = [];
+  for (const match of rawCommand.matchAll(/['"`]([^'"`]+)['"`]/g)) {
+    const value = match[1];
+    if (
+      value &&
+      (/[\\/]/.test(value) || /^file:/i.test(value) || /\.relay-swarm|relay[-_]swarm|snapshots|pool\.json/i.test(value))
+    ) {
+      candidates.push(value);
+    }
+  }
+  const patterns = [
+    /file:\/\/[^\s'"`;),]+/gi,
+    /[A-Za-z]:[\\/][^\s'"`;),]+/g,
+    /(?:\.{0,2}[\\/])?[^\s'"`;()]*(?:\.relay-swarm|relay[-_]swarm)[\\/][^\s'"`;()]*/gi,
+    /(?:\.{0,2}[\\/])?[^\s'"`;()]*snapshots[\\/][^\s'"`;()]*/gi,
+    /(?:\.{0,2}[\\/])?[^\s'"`;()]*pool\.json(?:\.bak)?/gi,
+  ];
+  for (const pattern of patterns) {
+    for (const match of rawCommand.matchAll(pattern)) {
+      if (match[0]) candidates.push(match[0].replace(/[.,;]+$/, ''));
+    }
+  }
+  for (const candidate of candidates) {
+    if (isCandidateProtected(candidate, state)) return true;
+  }
+  return false;
+}
+
+function analyzeShellCommand(rawCommand, initialState, depth = 0) {
+  if (depth > 4) return false;
+  const state = { ...initialState };
+  const tokens = tokenizeShell(rawCommand);
+  let segment = [];
+  const segments = [];
+  for (const token of tokens) {
+    if (SEGMENT_OPS.has(token)) {
+      if (segment.length > 0) {
+        segments.push(segment);
+        segment = [];
+      }
+    } else {
+      segment.push(token);
+    }
+  }
+  if (segment.length > 0) segments.push(segment);
+
+  for (const seg of segments) {
+    for (const target of extractRedirectionTargets(seg)) {
+      if (isCandidateProtected(target, state)) return true;
+    }
+    let start = 0;
+    while (start < seg.length && /^[A-Za-z_][A-Za-z0-9_]*=.*/.test(seg[start])) start++;
+    if (start >= seg.length) continue;
+    const cmd = commandBasename(seg[start]);
+    if (!cmd) continue;
+    const args = seg.slice(start + 1);
+
+    if (CHANGE_DIR_COMMANDS.has(cmd)) {
+      const target = args.find((arg) => !isOptionToken(arg));
+      if (target) {
+        const resolved = resolvePathToken(target, state.cwd, state.env);
+        if (resolved) state.cwd = resolved;
+      }
+      continue;
+    }
+
+    if (SHELL_COMMANDS.has(cmd)) {
+      const flagIndex = args.findIndex((arg) => SHELL_COMMAND_FLAGS.has(arg.toLowerCase()));
+      if (flagIndex >= 0 && flagIndex + 1 < args.length) {
+        const nested = args.slice(flagIndex + 1).join(' ');
+        if (analyzeShellCommand(nested, state, depth + 1)) return true;
+      }
+    }
+
+    let writeTargets = [];
+    if (
+      DELETE_COMMANDS.has(cmd) ||
+      CONTENT_COMMANDS.has(cmd) ||
+      cmd === 'new-item' || cmd === 'ni' ||
+      cmd === 'move-item' || cmd === 'mi' ||
+      cmd === 'rename-item' || cmd === 'rni' ||
+      MOVE_COMMANDS.has(cmd) ||
+      META_COMMANDS.has(cmd)
+    ) {
+      if (
+        cmd.startsWith('set-content') || cmd === 'add-content' || cmd === 'ac' ||
+        cmd === 'out-file' || cmd === 'clear-content' || cmd === 'clc' ||
+        cmd === 'remove-item' || cmd === 'ri' || cmd === 'copy-item' || cmd === 'cpi' ||
+        cmd === 'move-item' || cmd === 'mi' || cmd === 'new-item' || cmd === 'ni' ||
+        cmd === 'rename-item' || cmd === 'rni'
+      ) {
+        writeTargets = MOVE_COMMANDS.has(cmd)
+          ? positionalArgs(args)
+          : collectPowerShellPathTargets(cmd, args);
+      } else if (cmd === 'chmod' || cmd === 'chown') {
+        const pos = positionalArgs(args);
+        writeTargets = pos.slice(1);
+      } else if (cmd === 'ln') {
+        const pos = positionalArgs(args);
+        writeTargets = pos.length > 1 ? [pos[pos.length - 1]] : pos;
+      } else {
+        writeTargets = positionalArgs(args);
+      }
+    } else if (COPY_COMMANDS.has(cmd)) {
+      const pos = positionalArgs(args);
+      writeTargets = pos.length > 1 ? [pos[pos.length - 1]] : [];
+    } else if (CREATE_COMMANDS.has(cmd)) {
+      writeTargets = positionalArgs(args);
+    } else if (cmd === 'robocopy') {
+      const pos = positionalArgs(args);
+      writeTargets = pos.length > 1 ? [pos[1]] : [];
+    } else if (cmd === 'dd') {
+      for (const arg of args) {
+        if (arg.toLowerCase().startsWith('of=')) writeTargets.push(arg.slice(3));
+      }
+    } else if (cmd === 'sed' || cmd === 'perl') {
+      const inPlace = args.some((arg) => arg === '-i' || arg.startsWith('-i'));
+      if (inPlace) {
+        const pos = positionalArgs(args);
+        if (pos.length > 0) writeTargets = [pos[pos.length - 1]];
+      }
+    }
+
+    for (const target of writeTargets) {
+      if (isCandidateProtected(target, state)) return true;
+    }
+
+    if (rawFallbackWritesProtected(seg.join(' '), state)) return true;
+  }
+
+  return false;
+}
+
+function getToolInput(payload) {
+  return (
     payload.toolInput ??
     payload.tool_input ??
     payload.args ??
     payload.arguments ??
     payload.parameters ??
-    {};
-  if (!input || typeof input !== 'object') return [];
-
-  const candidates = [
-    input.path,
-    input.filePath,
-    input.file_path,
-    input.targetFile,
-    input.TargetFile,
-    input.target_file,
-    input.destination,
-  ];
-  return candidates.filter((v) => typeof v === 'string' && v.length > 0);
+    payload.input ??
+    {}
+  );
 }
 
-function isSnapshotPath(targetPath) {
-  const normalized = path.normalize(targetPath).replaceAll('\\', '/');
-  return /(^|\/)\.relay-swarm\/snapshots(\/|$)/.test(normalized) ||
-    /(^|\/)relay-swarm\/.*\/snapshots(\/|$)/.test(normalized) ||
-    /(^|\/)snapshots(\/|$)/.test(normalized) && /relay[-_]swarm/i.test(normalized);
+function extractPathFields(value, out = [], depth = 0) {
+  if (depth > 6 || value === null || value === undefined) return out;
+  if (typeof value === 'string') {
+    out.push(value);
+    return out;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) extractPathFields(item, out, depth + 1);
+    return out;
+  }
+  if (typeof value === 'object') {
+    for (const [key, item] of Object.entries(value)) {
+      if (
+        typeof item === 'string' &&
+        /(?:path|file|target|dest|output|source|folder|dir|uri|url|location)/i.test(key)
+      ) {
+        out.push(item);
+      } else if (item && typeof item === 'object') {
+        extractPathFields(item, out, depth + 1);
+      }
+    }
+  }
+  return out;
+}
+
+function toolMayWrite(toolName) {
+  if (WRITE_TOOLS.has(toolName)) return true;
+  const lower = toolName.toLowerCase();
+  const action = lower.includes('__') ? lower.slice(lower.lastIndexOf('__') + 2) : lower;
+  return /(write|edit|patch|create|delete|remove|move|rename|copy|append|truncate|upload|save|put|post|update|set|commit|apply|replace|insert|mkdir|chmod|chown)/i.test(action);
+}
+
+function denyPreToolUse(legacyDecision) {
+  return {
+    decision: legacyDecision ? 'block' : 'deny',
+    reason: SNAPSHOT_DENY_REASON,
+  };
 }
 
 function handlePreToolUse(payload, legacyDecision = false) {
   const toolName = String(
-    payload.toolName ?? payload.tool_name ?? payload.tool ?? ''
+    payload.toolName ?? payload.tool_name ?? payload.tool ?? payload.name ?? '',
   );
+  const toolLower = toolName.toLowerCase();
+  const toolInput = getToolInput(payload);
+  const env = process.env;
+  const dataDir = resolveDataDir(env);
+  const cwd =
+    typeof payload.cwd === 'string' && payload.cwd.trim()
+      ? path.resolve(payload.cwd)
+      : process.cwd();
+  const state = { cwd, env, dataDir };
 
-  // Fast path: unrelated tools pass immediately.
-  if (!WRITE_TOOLS.has(toolName)) {
+  if (
+    toolInput === null ||
+    (typeof toolInput !== 'string' &&
+      (typeof toolInput !== 'object' || Array.isArray(toolInput)))
+  ) {
+    diagnostic(`Ignoring malformed toolInput for ${toolName || '<unknown>'}`);
     return {};
   }
 
-  const targets = extractTargetPaths(payload);
-  for (const target of targets) {
-    if (isSnapshotPath(target)) {
-      return {
-        decision: legacyDecision ? 'block' : 'deny',
-        reason:
-          'Relay Swarm artifact snapshots are strictly read-only. Materialize a clean workspace leg instead.',
-      };
+  if (SHELL_TOOLS.has(toolLower) || toolLower.endsWith('.exec_command')) {
+    const commandText =
+      typeof toolInput === 'string'
+        ? toolInput
+        : typeof toolInput.command === 'string'
+          ? toolInput.command
+          : typeof toolInput.CommandLine === 'string'
+            ? toolInput.CommandLine
+            : typeof toolInput.cmd === 'string'
+              ? toolInput.cmd
+              : typeof toolInput.script === 'string'
+                ? toolInput.script
+                : '';
+    if (!commandText.trim()) {
+      diagnostic(`Ignoring ${toolName} input without a string command`);
+      return {};
+    }
+    if (analyzeShellCommand(commandText, state)) {
+      return denyPreToolUse(legacyDecision);
+    }
+    return {};
+  }
+
+  if (!toolMayWrite(toolName)) {
+    return {};
+  }
+
+  const directCandidates = [
+    toolInput.path,
+    toolInput.filePath,
+    toolInput.file_path,
+    toolInput.targetFile,
+    toolInput.TargetFile,
+    toolInput.target_file,
+    toolInput.destination,
+  ].filter((v) => typeof v === 'string' && v.length > 0);
+  const allCandidates = [...directCandidates, ...extractPathFields(toolInput)];
+
+  for (const target of allCandidates) {
+    if (isCandidateProtected(target, state)) {
+      return denyPreToolUse(legacyDecision);
     }
   }
 
   return {};
 }
 
-function hasActiveLeg(dataDir) {
-  const poolPath = path.join(dataDir, 'pool.json');
+function readActiveMarker(statePath) {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      diagnostic(`Ignoring malformed active leg state at ${statePath}`);
+      return [];
+    }
+    if (parsed.ownerPid !== undefined) {
+      const pid = parsed.ownerPid;
+      if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) {
+        diagnostic(`Malformed active leg state at ${statePath}: invalid ownerPid`);
+        return [];
+      }
+      try {
+        process.kill(pid, 0);
+      } catch (err) {
+        if (err && err.code === 'ESRCH') return [];
+        if (!err || err.code !== 'EPERM') throw err;
+      }
+    }
+    const rawLegs = Array.isArray(parsed.legs)
+      ? parsed.legs
+      : Array.isArray(parsed.activeLegs)
+        ? parsed.activeLegs
+        : null;
+    if (!rawLegs) {
+      diagnostic(`Malformed active leg state at ${statePath}: expected a legs array`);
+      return [];
+    }
+    return rawLegs.filter(
+      (leg) => leg && typeof leg === 'object' && !Array.isArray(leg) && (leg.legId || leg.workspaceDir),
+    );
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return [];
+    diagnostic(
+      `Failed to read active leg state at ${statePath}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return [];
+  }
+}
+
+function readActiveLegMarkers(dataDir) {
+  let foundAnyMarker = false;
+  const legs = [];
+  let entries = [];
+  try {
+    entries = fs.readdirSync(dataDir);
+  } catch (err) {
+    if (err && err.code !== 'ENOENT') {
+      diagnostic(
+        `Failed to list active leg state at ${dataDir}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    return { foundAnyMarker: false, active: false };
+  }
+  for (const name of entries) {
+    if (name !== ACTIVE_LEG_STATE_FILENAME && !ACTIVE_LEG_SHARD_RE.test(name)) continue;
+    foundAnyMarker = true;
+    legs.push(...readActiveMarker(path.join(dataDir, name)));
+  }
+  return { foundAnyMarker, active: legs.length > 0 };
+}
+
+function poolHasActiveLeg(poolPath) {
   if (!fs.existsSync(poolPath)) return false;
-
-  const raw = fs.readFileSync(poolPath, 'utf8');
-  const pool = JSON.parse(raw);
-  if (!pool || typeof pool !== 'object') return false;
-
-  if (Array.isArray(pool.activeLegs) && pool.activeLegs.length > 0) return true;
-  if (Array.isArray(pool.legs)) {
-    return pool.legs.some(
-      (leg) =>
-        leg &&
-        typeof leg === 'object' &&
-        (leg.status === 'active' ||
-          leg.status === 'running' ||
-          leg.status === 'in_progress')
+  try {
+    const pool = JSON.parse(fs.readFileSync(poolPath, 'utf8'));
+    if (!pool || typeof pool !== 'object') return false;
+    if (Array.isArray(pool.activeLegs) && pool.activeLegs.length > 0) return true;
+    if (Array.isArray(pool.legs)) {
+      return pool.legs.some(
+        (leg) =>
+          leg &&
+          typeof leg === 'object' &&
+          (leg.status === 'active' ||
+            leg.status === 'running' ||
+            leg.status === 'in_progress'),
+      );
+    }
+    if (pool.activeLegId || pool.currentLegId) return true;
+    if (pool.status === 'running' || pool.status === 'active') return true;
+  } catch (err) {
+    diagnostic(
+      `Failed to read pool state at ${poolPath}: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
-  if (pool.activeLegId || pool.currentLegId) return true;
-  if (pool.status === 'running' || pool.status === 'active') return true;
   return false;
+}
+
+function hasActiveLeg(dataDir, cwd) {
+  const markers = readActiveLegMarkers(dataDir);
+  if (markers.foundAnyMarker) {
+    return markers.active;
+  }
+  // Legacy fallback: check <dataDir>/pool.json and <cwd>/.relay-swarm/pool.json
+  const candidates = new Set([
+    path.resolve(dataDir, 'pool.json'),
+    path.resolve(cwd, '.relay-swarm', 'pool.json'),
+  ]);
+  for (const poolPath of candidates) {
+    if (poolHasActiveLeg(poolPath)) return true;
+  }
+  return false;
+}
+
+function isStopHookActive(payload) {
+  return (
+    payload.continuationActive === true ||
+    payload.continuation_active === true ||
+    payload.stop_hook_active === true ||
+    payload.stopHookActive === true ||
+    payload.StopHookActive === true
+  );
 }
 
 function handleStop(payload, legacyDecision = false) {
   // CRITICAL: prevent infinite continuation loops.
-  if (payload.continuationActive === true || payload.continuation_active === true) {
+  if (isStopHookActive(payload)) {
     return {};
   }
 
-  const dataDir =
-    process.env.RELAY_SWARM_DATA_DIR ||
-    path.join(payload.cwd || process.cwd(), '.relay-swarm');
-  const stopFlagPath = path.join(dataDir, 'stop.flag');
+  const dataDir = resolveDataDir(process.env);
+  const cwd =
+    typeof payload.cwd === 'string' && payload.cwd.trim()
+      ? path.resolve(payload.cwd)
+      : process.cwd();
+  const stopFlagPath = path.join(dataDir, STOP_FLAG_FILENAME);
 
   try {
     if (fs.existsSync(stopFlagPath)) {
       return {};
     }
-    if (hasActiveLeg(dataDir)) {
+    if (hasActiveLeg(dataDir, cwd)) {
       return {
         decision: legacyDecision ? 'block' : 'continue',
-        reason:
-          'Relay Swarm still has an active leg in pool.json and no stop.flag is set. Commit or stop the active leg via relay_commit_leg / relay_stop before finishing.',
+        reason: ACTIVE_LEG_STOP_REASON,
       };
     }
-  } catch {
-    // Fail open on unreadable state files.
+  } catch (err) {
+    diagnostic(`Fail-open in stop handler: ${err instanceof Error ? err.message : String(err)}`);
     return {};
   }
 
@@ -174,10 +830,16 @@ if (!payload) {
   respond({});
 }
 
-if (event === 'pre-tool-use') {
-  respond(handlePreToolUse(payload, legacyDecision));
-} else if (event === 'stop') {
-  respond(handleStop(payload, legacyDecision));
-} else {
+try {
+  if (event === 'pre-tool-use') {
+    respond(handlePreToolUse(payload, legacyDecision));
+  } else if (event === 'stop') {
+    respond(handleStop(payload, legacyDecision));
+  } else {
+    diagnostic(`Unknown --event value: ${event || '<missing>'}`);
+    respond({});
+  }
+} catch (err) {
+  diagnostic(`Fail-open after unexpected hook error: ${err instanceof Error ? err.message : String(err)}`);
   respond({});
 }

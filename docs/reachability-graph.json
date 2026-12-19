@@ -1,0 +1,934 @@
+{
+  "schemaVersion": 1,
+  "entrypoints": [
+    {
+      "file": ".codex-plugin/plugin.json",
+      "kind": "codex-manifest",
+      "reason": "Codex plugin manifest (read-only trace)"
+    },
+    {
+      "file": ".mcp.json",
+      "kind": "codex-mcp",
+      "reason": "Codex MCP server config (read-only trace)"
+    },
+    {
+      "file": "hooks/hooks.json",
+      "kind": "codex-hook",
+      "reason": "Codex lifecycle hooks config (read-only trace)"
+    },
+    {
+      "file": "mcp_config.json",
+      "kind": "agy-mcp",
+      "reason": "Agy MCP server config"
+    },
+    {
+      "file": "plugin.json",
+      "kind": "agy-manifest",
+      "reason": "Agy plugin manifest"
+    },
+    {
+      "file": "scripts/check-reachability.ts",
+      "kind": "verify-script",
+      "reason": "package.json script \"verify:reachability\""
+    },
+    {
+      "file": "scripts/open-panel.ts",
+      "kind": "cli",
+      "reason": "CLI panel server/exporter"
+    },
+    {
+      "file": "scripts/relay-hook.sh",
+      "kind": "agy-hook",
+      "reason": "Agy lifecycle hook entrypoint"
+    },
+    {
+      "file": "scripts/verify-dynamic.ts",
+      "kind": "verify-script",
+      "reason": "package.json script \"verify:dynamic\""
+    },
+    {
+      "file": "scripts/verify-lemmascript.ts",
+      "kind": "verify-script",
+      "reason": "package.json script \"verify:lemmascript\""
+    },
+    {
+      "file": "scripts/verify-quint.sh",
+      "kind": "verify-script",
+      "reason": "package.json script \"verify:quint\""
+    },
+    {
+      "file": "scripts/verify-z3.ts",
+      "kind": "verify-script",
+      "reason": "package.json script \"verify:z3\""
+    },
+    {
+      "file": "src/index.ts",
+      "kind": "public-export",
+      "reason": "Public library entrypoint"
+    }
+  ],
+  "summary": {
+    "entrypointCount": 13,
+    "reachableCount": 39,
+    "edgeCount": 69,
+    "brokenEdgeCount": 0,
+    "cycleCount": 0,
+    "src": {
+      "total": 14,
+      "reachable": 14,
+      "unreachable": []
+    },
+    "scripts": {
+      "total": 12,
+      "reachable": 12,
+      "unreachable": []
+    },
+    "tests": {
+      "total": 5,
+      "reachable": 1,
+      "unreachable": [
+        "tests/codex-hooks.test.ts",
+        "tests/codex-plugin.test.ts",
+        "tests/dashboard.test.ts",
+        "tests/relay-swarm.test.ts"
+      ]
+    }
+  },
+  "reachable": {
+    ".codex-plugin/plugin.json": {
+      "file": ".codex-plugin/plugin.json",
+      "depth": 0,
+      "shortestPath": [
+        ".codex-plugin/plugin.json"
+      ],
+      "entrypointKind": "codex-manifest",
+      "inDegree": 0,
+      "outDegree": 5
+    },
+    ".mcp.json": {
+      "file": ".mcp.json",
+      "depth": 0,
+      "shortestPath": [
+        ".mcp.json"
+      ],
+      "entrypointKind": "codex-mcp",
+      "inDegree": 1,
+      "outDegree": 1
+    },
+    "agents/relay-worker.md": {
+      "file": "agents/relay-worker.md",
+      "depth": 1,
+      "shortestPath": [
+        "plugin.json",
+        "agents/relay-worker.md"
+      ],
+      "entrypointKind": "agy-manifest",
+      "inDegree": 1,
+      "outDegree": 0
+    },
+    "agents/stall-judge.md": {
+      "file": "agents/stall-judge.md",
+      "depth": 1,
+      "shortestPath": [
+        "plugin.json",
+        "agents/stall-judge.md"
+      ],
+      "entrypointKind": "agy-manifest",
+      "inDegree": 1,
+      "outDegree": 0
+    },
+    "assets/logo.svg": {
+      "file": "assets/logo.svg",
+      "depth": 1,
+      "shortestPath": [
+        ".codex-plugin/plugin.json",
+        "assets/logo.svg"
+      ],
+      "entrypointKind": "codex-manifest",
+      "inDegree": 2,
+      "outDegree": 0
+    },
+    "formal/quint/relay_swarm.qnt": {
+      "file": "formal/quint/relay_swarm.qnt",
+      "depth": 1,
+      "shortestPath": [
+        "scripts/verify-quint.sh",
+        "formal/quint/relay_swarm.qnt"
+      ],
+      "entrypointKind": "verify-script",
+      "inDegree": 1,
+      "outDegree": 0
+    },
+    "hooks/hooks.json": {
+      "file": "hooks/hooks.json",
+      "depth": 0,
+      "shortestPath": [
+        "hooks/hooks.json"
+      ],
+      "entrypointKind": "codex-hook",
+      "inDegree": 1,
+      "outDegree": 1
+    },
+    "mcp_config.json": {
+      "file": "mcp_config.json",
+      "depth": 0,
+      "shortestPath": [
+        "mcp_config.json"
+      ],
+      "entrypointKind": "agy-mcp",
+      "inDegree": 1,
+      "outDegree": 1
+    },
+    "plugin.json": {
+      "file": "plugin.json",
+      "depth": 0,
+      "shortestPath": [
+        "plugin.json"
+      ],
+      "entrypointKind": "agy-manifest",
+      "inDegree": 0,
+      "outDegree": 7
+    },
+    "rules/relay-isolation.md": {
+      "file": "rules/relay-isolation.md",
+      "depth": 1,
+      "shortestPath": [
+        "plugin.json",
+        "rules/relay-isolation.md"
+      ],
+      "entrypointKind": "agy-manifest",
+      "inDegree": 1,
+      "outDegree": 0
+    },
+    "scripts/check-reachability.ts": {
+      "file": "scripts/check-reachability.ts",
+      "depth": 0,
+      "shortestPath": [
+        "scripts/check-reachability.ts"
+      ],
+      "entrypointKind": "verify-script",
+      "inDegree": 0,
+      "outDegree": 0
+    },
+    "scripts/codex-hook-core.mjs": {
+      "file": "scripts/codex-hook-core.mjs",
+      "depth": 2,
+      "shortestPath": [
+        "hooks/hooks.json",
+        "scripts/codex-hook.mjs",
+        "scripts/codex-hook-core.mjs"
+      ],
+      "entrypointKind": "codex-hook",
+      "inDegree": 1,
+      "outDegree": 0
+    },
+    "scripts/codex-hook.mjs": {
+      "file": "scripts/codex-hook.mjs",
+      "depth": 1,
+      "shortestPath": [
+        "hooks/hooks.json",
+        "scripts/codex-hook.mjs"
+      ],
+      "entrypointKind": "codex-hook",
+      "inDegree": 1,
+      "outDegree": 1
+    },
+    "scripts/codex-mcp.mjs": {
+      "file": "scripts/codex-mcp.mjs",
+      "depth": 1,
+      "shortestPath": [
+        ".mcp.json",
+        "scripts/codex-mcp.mjs"
+      ],
+      "entrypointKind": "codex-mcp",
+      "inDegree": 1,
+      "outDegree": 1
+    },
+    "scripts/open-panel.ts": {
+      "file": "scripts/open-panel.ts",
+      "depth": 0,
+      "shortestPath": [
+        "scripts/open-panel.ts"
+      ],
+      "entrypointKind": "cli",
+      "inDegree": 0,
+      "outDegree": 2
+    },
+    "scripts/relay-hook.mjs": {
+      "file": "scripts/relay-hook.mjs",
+      "depth": 1,
+      "shortestPath": [
+        "scripts/relay-hook.sh",
+        "scripts/relay-hook.mjs"
+      ],
+      "entrypointKind": "agy-hook",
+      "inDegree": 1,
+      "outDegree": 0
+    },
+    "scripts/relay-hook.sh": {
+      "file": "scripts/relay-hook.sh",
+      "depth": 0,
+      "shortestPath": [
+        "scripts/relay-hook.sh"
+      ],
+      "entrypointKind": "agy-hook",
+      "inDegree": 0,
+      "outDegree": 1
+    },
+    "scripts/run-mcp.sh": {
+      "file": "scripts/run-mcp.sh",
+      "depth": 1,
+      "shortestPath": [
+        "mcp_config.json",
+        "scripts/run-mcp.sh"
+      ],
+      "entrypointKind": "agy-mcp",
+      "inDegree": 1,
+      "outDegree": 1
+    },
+    "scripts/verify-dynamic.ts": {
+      "file": "scripts/verify-dynamic.ts",
+      "depth": 0,
+      "shortestPath": [
+        "scripts/verify-dynamic.ts"
+      ],
+      "entrypointKind": "verify-script",
+      "inDegree": 0,
+      "outDegree": 3
+    },
+    "scripts/verify-lemmascript.ts": {
+      "file": "scripts/verify-lemmascript.ts",
+      "depth": 0,
+      "shortestPath": [
+        "scripts/verify-lemmascript.ts"
+      ],
+      "entrypointKind": "verify-script",
+      "inDegree": 0,
+      "outDegree": 0
+    },
+    "scripts/verify-quint.sh": {
+      "file": "scripts/verify-quint.sh",
+      "depth": 0,
+      "shortestPath": [
+        "scripts/verify-quint.sh"
+      ],
+      "entrypointKind": "verify-script",
+      "inDegree": 0,
+      "outDegree": 1
+    },
+    "scripts/verify-z3.ts": {
+      "file": "scripts/verify-z3.ts",
+      "depth": 0,
+      "shortestPath": [
+        "scripts/verify-z3.ts"
+      ],
+      "entrypointKind": "verify-script",
+      "inDegree": 0,
+      "outDegree": 0
+    },
+    "skills/relay-swarm/SKILL.md": {
+      "file": "skills/relay-swarm/SKILL.md",
+      "depth": 1,
+      "shortestPath": [
+        ".codex-plugin/plugin.json",
+        "skills/relay-swarm/SKILL.md"
+      ],
+      "entrypointKind": "codex-manifest",
+      "inDegree": 2,
+      "outDegree": 0
+    },
+    "skills/relay-swarm/references/swarm-scaling.md": {
+      "file": "skills/relay-swarm/references/swarm-scaling.md",
+      "depth": 1,
+      "shortestPath": [
+        ".codex-plugin/plugin.json",
+        "skills/relay-swarm/references/swarm-scaling.md"
+      ],
+      "entrypointKind": "codex-manifest",
+      "inDegree": 2,
+      "outDegree": 0
+    },
+    "src/artifact-store.ts": {
+      "file": "src/artifact-store.ts",
+      "depth": 1,
+      "shortestPath": [
+        "src/index.ts",
+        "src/artifact-store.ts"
+      ],
+      "entrypointKind": "public-export",
+      "inDegree": 3,
+      "outDegree": 1
+    },
+    "src/bee-avatars.ts": {
+      "file": "src/bee-avatars.ts",
+      "depth": 1,
+      "shortestPath": [
+        "src/index.ts",
+        "src/bee-avatars.ts"
+      ],
+      "entrypointKind": "public-export",
+      "inDegree": 3,
+      "outDegree": 0
+    },
+    "src/config.ts": {
+      "file": "src/config.ts",
+      "depth": 1,
+      "shortestPath": [
+        "src/index.ts",
+        "src/config.ts"
+      ],
+      "entrypointKind": "public-export",
+      "inDegree": 3,
+      "outDegree": 1
+    },
+    "src/dashboard-server.ts": {
+      "file": "src/dashboard-server.ts",
+      "depth": 1,
+      "shortestPath": [
+        "scripts/open-panel.ts",
+        "src/dashboard-server.ts"
+      ],
+      "entrypointKind": "cli",
+      "inDegree": 3,
+      "outDegree": 4
+    },
+    "src/dashboard-types.ts": {
+      "file": "src/dashboard-types.ts",
+      "depth": 1,
+      "shortestPath": [
+        "scripts/open-panel.ts",
+        "src/dashboard-types.ts"
+      ],
+      "entrypointKind": "cli",
+      "inDegree": 5,
+      "outDegree": 3
+    },
+    "src/dashboard.ts": {
+      "file": "src/dashboard.ts",
+      "depth": 1,
+      "shortestPath": [
+        "src/index.ts",
+        "src/dashboard.ts"
+      ],
+      "entrypointKind": "public-export",
+      "inDegree": 2,
+      "outDegree": 2
+    },
+    "src/evaluator.ts": {
+      "file": "src/evaluator.ts",
+      "depth": 1,
+      "shortestPath": [
+        "scripts/verify-dynamic.ts",
+        "src/evaluator.ts"
+      ],
+      "entrypointKind": "verify-script",
+      "inDegree": 4,
+      "outDegree": 1
+    },
+    "src/index.ts": {
+      "file": "src/index.ts",
+      "depth": 0,
+      "shortestPath": [
+        "src/index.ts"
+      ],
+      "entrypointKind": "public-export",
+      "inDegree": 1,
+      "outDegree": 13
+    },
+    "src/judge.ts": {
+      "file": "src/judge.ts",
+      "depth": 1,
+      "shortestPath": [
+        "src/index.ts",
+        "src/judge.ts"
+      ],
+      "entrypointKind": "public-export",
+      "inDegree": 3,
+      "outDegree": 1
+    },
+    "src/logger.ts": {
+      "file": "src/logger.ts",
+      "depth": 1,
+      "shortestPath": [
+        "src/index.ts",
+        "src/logger.ts"
+      ],
+      "entrypointKind": "public-export",
+      "inDegree": 5,
+      "outDegree": 1
+    },
+    "src/mcp-server.ts": {
+      "file": "src/mcp-server.ts",
+      "depth": 1,
+      "shortestPath": [
+        "src/index.ts",
+        "src/mcp-server.ts"
+      ],
+      "entrypointKind": "public-export",
+      "inDegree": 3,
+      "outDegree": 9
+    },
+    "src/scheduler.ts": {
+      "file": "src/scheduler.ts",
+      "depth": 1,
+      "shortestPath": [
+        "src/index.ts",
+        "src/scheduler.ts"
+      ],
+      "entrypointKind": "public-export",
+      "inDegree": 1,
+      "outDegree": 7
+    },
+    "src/target-generator.ts": {
+      "file": "src/target-generator.ts",
+      "depth": 1,
+      "shortestPath": [
+        "src/index.ts",
+        "src/target-generator.ts"
+      ],
+      "entrypointKind": "public-export",
+      "inDegree": 3,
+      "outDegree": 1
+    },
+    "src/types.ts": {
+      "file": "src/types.ts",
+      "depth": 1,
+      "shortestPath": [
+        "src/index.ts",
+        "src/types.ts"
+      ],
+      "entrypointKind": "public-export",
+      "inDegree": 11,
+      "outDegree": 0
+    },
+    "tests/pbt-harness.ts": {
+      "file": "tests/pbt-harness.ts",
+      "depth": 1,
+      "shortestPath": [
+        "scripts/verify-dynamic.ts",
+        "tests/pbt-harness.ts"
+      ],
+      "entrypointKind": "verify-script",
+      "inDegree": 1,
+      "outDegree": 0
+    }
+  },
+  "edges": [
+    {
+      "from": ".codex-plugin/plugin.json",
+      "to": ".mcp.json",
+      "kind": "manifest-ref",
+      "specifier": "./.mcp.json"
+    },
+    {
+      "from": ".codex-plugin/plugin.json",
+      "to": "assets/logo.svg",
+      "kind": "manifest-ref",
+      "specifier": "./assets/logo.svg"
+    },
+    {
+      "from": ".codex-plugin/plugin.json",
+      "to": "hooks/hooks.json",
+      "kind": "manifest-ref",
+      "specifier": "./hooks/hooks.json"
+    },
+    {
+      "from": ".codex-plugin/plugin.json",
+      "to": "skills/relay-swarm/references/swarm-scaling.md",
+      "kind": "manifest-ref",
+      "specifier": "./skills/"
+    },
+    {
+      "from": ".codex-plugin/plugin.json",
+      "to": "skills/relay-swarm/SKILL.md",
+      "kind": "manifest-ref",
+      "specifier": "./skills/"
+    },
+    {
+      "from": ".mcp.json",
+      "to": "scripts/codex-mcp.mjs",
+      "kind": "manifest-ref",
+      "specifier": "./scripts/codex-mcp.mjs"
+    },
+    {
+      "from": "hooks/hooks.json",
+      "to": "scripts/codex-hook.mjs",
+      "kind": "manifest-ref",
+      "specifier": "${PLUGIN_ROOT}/scripts/codex-hook.mjs"
+    },
+    {
+      "from": "mcp_config.json",
+      "to": "scripts/run-mcp.sh",
+      "kind": "manifest-ref",
+      "specifier": "${PLUGIN_ROOT}/scripts/run-mcp.sh"
+    },
+    {
+      "from": "plugin.json",
+      "to": "agents/relay-worker.md",
+      "kind": "manifest-convention",
+      "specifier": "agents/"
+    },
+    {
+      "from": "plugin.json",
+      "to": "agents/stall-judge.md",
+      "kind": "manifest-convention",
+      "specifier": "agents/"
+    },
+    {
+      "from": "plugin.json",
+      "to": "assets/logo.svg",
+      "kind": "manifest-ref",
+      "specifier": "assets/logo.svg"
+    },
+    {
+      "from": "plugin.json",
+      "to": "mcp_config.json",
+      "kind": "manifest-convention",
+      "specifier": "mcp_config.json"
+    },
+    {
+      "from": "plugin.json",
+      "to": "rules/relay-isolation.md",
+      "kind": "manifest-convention",
+      "specifier": "rules/"
+    },
+    {
+      "from": "plugin.json",
+      "to": "skills/relay-swarm/references/swarm-scaling.md",
+      "kind": "manifest-convention",
+      "specifier": "skills/"
+    },
+    {
+      "from": "plugin.json",
+      "to": "skills/relay-swarm/SKILL.md",
+      "kind": "manifest-convention",
+      "specifier": "skills/"
+    },
+    {
+      "from": "scripts/codex-hook.mjs",
+      "to": "scripts/codex-hook-core.mjs",
+      "kind": "import",
+      "specifier": "./codex-hook-core.mjs"
+    },
+    {
+      "from": "scripts/codex-mcp.mjs",
+      "to": "src/mcp-server.ts",
+      "kind": "dynamic-import",
+      "specifier": "../src/mcp-server.ts"
+    },
+    {
+      "from": "scripts/open-panel.ts",
+      "to": "src/dashboard-server.ts",
+      "kind": "import",
+      "specifier": "../src/dashboard-server.ts"
+    },
+    {
+      "from": "scripts/open-panel.ts",
+      "to": "src/dashboard-types.ts",
+      "kind": "import",
+      "specifier": "../src/dashboard-types.ts"
+    },
+    {
+      "from": "scripts/relay-hook.sh",
+      "to": "scripts/relay-hook.mjs",
+      "kind": "shell-ref",
+      "specifier": "relay-hook.mjs"
+    },
+    {
+      "from": "scripts/run-mcp.sh",
+      "to": "src/mcp-server.ts",
+      "kind": "shell-ref",
+      "specifier": "../src/mcp-server.ts"
+    },
+    {
+      "from": "scripts/verify-dynamic.ts",
+      "to": "src/evaluator.ts",
+      "kind": "import",
+      "specifier": "../src/evaluator.ts"
+    },
+    {
+      "from": "scripts/verify-dynamic.ts",
+      "to": "src/index.ts",
+      "kind": "import",
+      "specifier": "../src/index.ts"
+    },
+    {
+      "from": "scripts/verify-dynamic.ts",
+      "to": "tests/pbt-harness.ts",
+      "kind": "import",
+      "specifier": "../tests/pbt-harness.ts"
+    },
+    {
+      "from": "scripts/verify-quint.sh",
+      "to": "formal/quint/relay_swarm.qnt",
+      "kind": "shell-ref",
+      "specifier": "formal/quint/relay_swarm.qnt"
+    },
+    {
+      "from": "src/artifact-store.ts",
+      "to": "src/types.ts",
+      "kind": "import",
+      "specifier": "./types.ts"
+    },
+    {
+      "from": "src/config.ts",
+      "to": "src/types.ts",
+      "kind": "import",
+      "specifier": "./types.ts"
+    },
+    {
+      "from": "src/dashboard-server.ts",
+      "to": "src/dashboard-types.ts",
+      "kind": "import",
+      "specifier": "./dashboard-types.ts"
+    },
+    {
+      "from": "src/dashboard-server.ts",
+      "to": "src/dashboard.ts",
+      "kind": "import",
+      "specifier": "./dashboard.ts"
+    },
+    {
+      "from": "src/dashboard-server.ts",
+      "to": "src/logger.ts",
+      "kind": "import",
+      "specifier": "./logger.ts"
+    },
+    {
+      "from": "src/dashboard-server.ts",
+      "to": "src/types.ts",
+      "kind": "import",
+      "specifier": "./types.ts"
+    },
+    {
+      "from": "src/dashboard-types.ts",
+      "to": "src/bee-avatars.ts",
+      "kind": "import",
+      "specifier": "./bee-avatars.ts"
+    },
+    {
+      "from": "src/dashboard-types.ts",
+      "to": "src/logger.ts",
+      "kind": "import",
+      "specifier": "./logger.ts"
+    },
+    {
+      "from": "src/dashboard-types.ts",
+      "to": "src/types.ts",
+      "kind": "import",
+      "specifier": "./types.ts"
+    },
+    {
+      "from": "src/dashboard.ts",
+      "to": "src/bee-avatars.ts",
+      "kind": "import",
+      "specifier": "./bee-avatars.ts"
+    },
+    {
+      "from": "src/dashboard.ts",
+      "to": "src/dashboard-types.ts",
+      "kind": "import",
+      "specifier": "./dashboard-types.ts"
+    },
+    {
+      "from": "src/evaluator.ts",
+      "to": "src/types.ts",
+      "kind": "import",
+      "specifier": "./types.ts"
+    },
+    {
+      "from": "src/index.ts",
+      "to": "src/artifact-store.ts",
+      "kind": "export",
+      "specifier": "./artifact-store.ts"
+    },
+    {
+      "from": "src/index.ts",
+      "to": "src/bee-avatars.ts",
+      "kind": "export",
+      "specifier": "./bee-avatars.ts"
+    },
+    {
+      "from": "src/index.ts",
+      "to": "src/config.ts",
+      "kind": "export",
+      "specifier": "./config.ts"
+    },
+    {
+      "from": "src/index.ts",
+      "to": "src/dashboard-server.ts",
+      "kind": "export",
+      "specifier": "./dashboard-server.ts"
+    },
+    {
+      "from": "src/index.ts",
+      "to": "src/dashboard-types.ts",
+      "kind": "export",
+      "specifier": "./dashboard-types.ts"
+    },
+    {
+      "from": "src/index.ts",
+      "to": "src/dashboard.ts",
+      "kind": "export",
+      "specifier": "./dashboard.ts"
+    },
+    {
+      "from": "src/index.ts",
+      "to": "src/evaluator.ts",
+      "kind": "export",
+      "specifier": "./evaluator.ts"
+    },
+    {
+      "from": "src/index.ts",
+      "to": "src/judge.ts",
+      "kind": "export",
+      "specifier": "./judge.ts"
+    },
+    {
+      "from": "src/index.ts",
+      "to": "src/logger.ts",
+      "kind": "export",
+      "specifier": "./logger.ts"
+    },
+    {
+      "from": "src/index.ts",
+      "to": "src/mcp-server.ts",
+      "kind": "export",
+      "specifier": "./mcp-server.ts"
+    },
+    {
+      "from": "src/index.ts",
+      "to": "src/scheduler.ts",
+      "kind": "export",
+      "specifier": "./scheduler.ts"
+    },
+    {
+      "from": "src/index.ts",
+      "to": "src/target-generator.ts",
+      "kind": "export",
+      "specifier": "./target-generator.ts"
+    },
+    {
+      "from": "src/index.ts",
+      "to": "src/types.ts",
+      "kind": "export",
+      "specifier": "./types.ts"
+    },
+    {
+      "from": "src/judge.ts",
+      "to": "src/types.ts",
+      "kind": "import",
+      "specifier": "./types.ts"
+    },
+    {
+      "from": "src/logger.ts",
+      "to": "src/types.ts",
+      "kind": "import",
+      "specifier": "./types.ts"
+    },
+    {
+      "from": "src/mcp-server.ts",
+      "to": "src/artifact-store.ts",
+      "kind": "import",
+      "specifier": "./artifact-store.ts"
+    },
+    {
+      "from": "src/mcp-server.ts",
+      "to": "src/config.ts",
+      "kind": "import",
+      "specifier": "./config.ts"
+    },
+    {
+      "from": "src/mcp-server.ts",
+      "to": "src/dashboard-server.ts",
+      "kind": "import",
+      "specifier": "./dashboard-server.ts"
+    },
+    {
+      "from": "src/mcp-server.ts",
+      "to": "src/dashboard-types.ts",
+      "kind": "import",
+      "specifier": "./dashboard-types.ts"
+    },
+    {
+      "from": "src/mcp-server.ts",
+      "to": "src/evaluator.ts",
+      "kind": "import",
+      "specifier": "./evaluator.ts"
+    },
+    {
+      "from": "src/mcp-server.ts",
+      "to": "src/judge.ts",
+      "kind": "import",
+      "specifier": "./judge.ts"
+    },
+    {
+      "from": "src/mcp-server.ts",
+      "to": "src/logger.ts",
+      "kind": "import",
+      "specifier": "./logger.ts"
+    },
+    {
+      "from": "src/mcp-server.ts",
+      "to": "src/target-generator.ts",
+      "kind": "import",
+      "specifier": "./target-generator.ts"
+    },
+    {
+      "from": "src/mcp-server.ts",
+      "to": "src/types.ts",
+      "kind": "import",
+      "specifier": "./types.ts"
+    },
+    {
+      "from": "src/scheduler.ts",
+      "to": "src/artifact-store.ts",
+      "kind": "import",
+      "specifier": "./artifact-store.ts"
+    },
+    {
+      "from": "src/scheduler.ts",
+      "to": "src/config.ts",
+      "kind": "import",
+      "specifier": "./config.ts"
+    },
+    {
+      "from": "src/scheduler.ts",
+      "to": "src/evaluator.ts",
+      "kind": "import",
+      "specifier": "./evaluator.ts"
+    },
+    {
+      "from": "src/scheduler.ts",
+      "to": "src/judge.ts",
+      "kind": "import",
+      "specifier": "./judge.ts"
+    },
+    {
+      "from": "src/scheduler.ts",
+      "to": "src/logger.ts",
+      "kind": "import",
+      "specifier": "./logger.ts"
+    },
+    {
+      "from": "src/scheduler.ts",
+      "to": "src/target-generator.ts",
+      "kind": "import",
+      "specifier": "./target-generator.ts"
+    },
+    {
+      "from": "src/scheduler.ts",
+      "to": "src/types.ts",
+      "kind": "import",
+      "specifier": "./types.ts"
+    },
+    {
+      "from": "src/target-generator.ts",
+      "to": "src/types.ts",
+      "kind": "import",
+      "specifier": "./types.ts"
+    }
+  ],
+  "brokenEdges": [],
+  "cycles": []
+}

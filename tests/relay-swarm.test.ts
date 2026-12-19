@@ -2052,4 +2052,172 @@ describe('Rounds 1–8 Capabilities', () => {
     expect(evenMetrics.bestScore).toBe(5);
     expect(evenMetrics.totalDelta).toBe(5); // min: baseline 10 - best 5 = +5
   });
+
+  // 9. Round 9: hardened Antigravity relay-hook.mjs regression tests
+  test('Round 9: scripts/relay-hook.mjs handles active-legs markers, PLUGIN_DATA precedence, shell/symlink store protection, anti-loop aliases, and malformed JSON fail-open', () => {
+    const runRaw = (
+      args: string[],
+      rawStdin: string,
+      env: Record<string, string | undefined>,
+    ) => {
+      const childEnv: Record<string, string> = {};
+      for (const [k, v] of Object.entries({ ...process.env, ...env })) {
+        if (v !== undefined) childEnv[k] = v;
+      }
+      // Explicitly omit keys passed as undefined so RELAY_SWARM_DATA_DIR/PLUGIN_DATA can be cleared
+      for (const [k, v] of Object.entries(env)) {
+        if (v === undefined) delete childEnv[k];
+      }
+      const res = Bun.spawnSync([process.execPath, RELAY_HOOK_MJS, ...args], {
+        stdin: Buffer.from(rawStdin, 'utf8'),
+        stdout: 'pipe',
+        stderr: 'pipe',
+        env: childEnv,
+      });
+      expect(res.exitCode).toBe(0);
+      const stdout = new TextDecoder().decode(res.stdout).trim();
+      const stderr = new TextDecoder().decode(res.stderr);
+      return {
+        output: JSON.parse(stdout) as Record<string, unknown>,
+        stderr,
+      };
+    };
+
+    // active-legs.json with live ownerPid -> continue; --legacy-decision -> block
+    const dataDir = createTempDir('rs-r9-hook-');
+    const storeDir = path.join(dataDir, 'store');
+    const snapDir = path.join(storeDir, 'snapshots', 'art-1');
+    fs.mkdirSync(snapDir, { recursive: true });
+    fs.writeFileSync(path.join(storeDir, 'pool.json'), '{}', 'utf8');
+    fs.writeFileSync(path.join(snapDir, 'code.ts'), 'export const x = 1;\n', 'utf8');
+
+    fs.writeFileSync(
+      path.join(dataDir, 'active-legs.json'),
+      JSON.stringify({
+        ownerPid: process.pid,
+        legs: [{ legId: 'leg-live', workspaceDir: '/tmp/ws-live' }],
+      }),
+      'utf8',
+    );
+    const liveStop = runRaw(['--event', 'stop'], JSON.stringify({ cwd: dataDir }), {
+      RELAY_SWARM_DATA_DIR: dataDir,
+      PLUGIN_DATA: undefined,
+    });
+    expect(liveStop.output.decision).toBe('continue');
+    expect(liveStop.output).not.toHaveProperty('hookSpecificOutput');
+
+    const liveStopLegacy = runRaw(
+      ['--event', 'stop', '--legacy-decision'],
+      JSON.stringify({ cwd: dataDir }),
+      { RELAY_SWARM_DATA_DIR: dataDir, PLUGIN_DATA: undefined },
+    );
+    expect(liveStopLegacy.output.decision).toBe('block');
+
+    // stop_hook_active anti-loop alias -> {}
+    const antiLoopStop = runRaw(
+      ['--event', 'stop'],
+      JSON.stringify({ cwd: dataDir, stop_hook_active: true }),
+      { RELAY_SWARM_DATA_DIR: dataDir, PLUGIN_DATA: undefined },
+    );
+    expect(antiLoopStop.output).toEqual({});
+
+    // active-legs.<uuid>.json shard with dead ownerPid -> {}
+    fs.unlinkSync(path.join(dataDir, 'active-legs.json'));
+    const shardName = 'active-legs.11111111-2222-3333-4444-555555555555.json';
+    fs.writeFileSync(
+      path.join(dataDir, shardName),
+      JSON.stringify({
+        ownerPid: 2147483000,
+        legs: [{ legId: 'leg-dead', workspaceDir: '/tmp/ws-dead' }],
+      }),
+      'utf8',
+    );
+    const deadShardStop = runRaw(['--event', 'stop'], JSON.stringify({ cwd: dataDir }), {
+      RELAY_SWARM_DATA_DIR: dataDir,
+      PLUGIN_DATA: undefined,
+    });
+    expect(deadShardStop.output).toEqual({});
+
+    // PLUGIN_DATA precedence when RELAY_SWARM_DATA_DIR is absent or unexpanded ${PLUGIN_DATA}
+    const pluginDataDir = createTempDir('rs-r9-plugin-data-');
+    fs.writeFileSync(
+      path.join(pluginDataDir, shardName),
+      JSON.stringify({
+        ownerPid: process.pid,
+        legs: [{ legId: 'leg-shard-live', workspaceDir: '/tmp/ws-shard' }],
+      }),
+      'utf8',
+    );
+    const pluginDataStop = runRaw(['--event', 'stop'], JSON.stringify({ cwd: dataDir }), {
+      RELAY_SWARM_DATA_DIR: '${RELAY_SWARM_DATA_DIR}',
+      PLUGIN_DATA: pluginDataDir,
+    });
+    expect(pluginDataStop.output.decision).toBe('continue');
+
+    // Unexpanded ${PLUGIN_DATA} is ignored (falls back to home/.relay-swarm rather than creating literal dir)
+    const fakeHome = createTempDir('rs-r9-home-');
+    const unexpandedStop = runRaw(['--event', 'stop'], JSON.stringify({ cwd: fakeHome }), {
+      HOME: fakeHome,
+      RELAY_SWARM_DATA_DIR: undefined,
+      PLUGIN_DATA: '${PLUGIN_DATA}',
+    });
+    expect(unexpandedStop.output).toEqual({});
+    expect(fs.existsSync(path.join(process.cwd(), '${PLUGIN_DATA}'))).toBe(false);
+
+    // run_command / bash redirection and rm targeting <dataDir>/store/pool.json & snapshots/ -> deny
+    const poolPath = path.join(storeDir, 'pool.json');
+    const snapFile = path.join(snapDir, 'code.ts');
+    const redirPool = runRaw(
+      ['--event', 'pre-tool-use'],
+      JSON.stringify({
+        toolName: 'run_command',
+        toolInput: { command: `echo bad > "${poolPath}"` },
+      }),
+      { RELAY_SWARM_DATA_DIR: dataDir },
+    );
+    expect(redirPool.output.decision).toBe('deny');
+    expect(redirPool.output).not.toHaveProperty('hookSpecificOutput');
+
+    const rmSnap = runRaw(
+      ['--event', 'pre-tool-use'],
+      JSON.stringify({
+        toolName: 'bash',
+        toolInput: { command: `rm -f "${snapFile}"` },
+      }),
+      { RELAY_SWARM_DATA_DIR: dataDir },
+    );
+    expect(rmSnap.output.decision).toBe('deny');
+
+    // --legacy-decision emits "block" for shell denial
+    const rmSnapLegacy = runRaw(
+      ['--event', 'pre-tool-use', '--legacy-decision'],
+      JSON.stringify({
+        toolName: 'bash',
+        toolInput: { command: `rm -f "${snapFile}"` },
+      }),
+      { RELAY_SWARM_DATA_DIR: dataDir },
+    );
+    expect(rmSnapLegacy.output.decision).toBe('block');
+
+    // Symlink pointing into <dataDir>/store/snapshots/ -> deny
+    const linkDir = createTempDir('rs-r9-link-');
+    const linkPath = path.join(linkDir, 'escape-link');
+    fs.symlinkSync(snapDir, linkPath);
+    const symlinkWrite = runRaw(
+      ['--event', 'pre-tool-use'],
+      JSON.stringify({
+        toolName: 'write_to_file',
+        toolInput: { TargetFile: path.join(linkPath, 'code.ts') },
+      }),
+      { RELAY_SWARM_DATA_DIR: dataDir },
+    );
+    expect(symlinkWrite.output.decision).toBe('deny');
+
+    // Malformed JSON stdin fails open ({}, exit 0) with [relay-swarm-hook] stderr diagnostic
+    const malformed = runRaw(['--event', 'pre-tool-use'], '{not-json', {
+      RELAY_SWARM_DATA_DIR: dataDir,
+    });
+    expect(malformed.output).toEqual({});
+    expect(malformed.stderr).toContain('[relay-swarm-hook]');
+  });
 });

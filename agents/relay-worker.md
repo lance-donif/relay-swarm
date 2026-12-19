@@ -27,7 +27,7 @@ You are a **short-lived, isolated relay worker** executing a single leg of a `re
 
 1. Read the clean artifact and the assigned target score, direction (`min`/`max`), and isolated evaluation command provided in your launch prompt.
 2. Run the baseline evaluation once in your scratch workspace to confirm reproducibility.
-3. Propose and implement bold, high-leverage structural changes inside your scratch workspace. Do not mutate the read-only artifact store directly.
+3. Propose and implement bold, high-leverage structural changes inside your scratch workspace. Both `<dataDir>/store/snapshots/` AND `<dataDir>/store/pool.json(.bak)` are strictly read-only, and `<dataDir>/active-legs*.json` is managed solely by the MCP server (`relay_next_leg_spec` / `relay_commit_leg`).
 4. Re-run the isolated evaluation command after each meaningful change. Record exact scores, wall time, and a concise summary of structural changes vs. parameter tweaks.
 5. Exit cleanly when one of the following occurs:
    - You meet or beat the assigned target score.

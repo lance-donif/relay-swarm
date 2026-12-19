@@ -4,6 +4,21 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENTRYPOINT="$SCRIPT_DIR/../src/mcp-server.ts"
 
+# Guard against literal unexpanded ${...} or empty data-dir env vars so
+# resolveDataDir() never creates a directory literally named "${PLUGIN_DATA}".
+if [ -n "${RELAY_SWARM_DATA_DIR+x}" ]; then
+  trimmed_relay_dir="$(printf '%s' "$RELAY_SWARM_DATA_DIR" | xargs)"
+  if [ -z "$trimmed_relay_dir" ] || [[ "$trimmed_relay_dir" == *'${'*'}'* ]]; then
+    unset RELAY_SWARM_DATA_DIR
+  fi
+fi
+if [ -n "${PLUGIN_DATA+x}" ]; then
+  trimmed_plugin_data="$(printf '%s' "$PLUGIN_DATA" | xargs)"
+  if [ -z "$trimmed_plugin_data" ] || [[ "$trimmed_plugin_data" == *'${'*'}'* ]]; then
+    unset PLUGIN_DATA
+  fi
+fi
+
 if command -v bun >/dev/null 2>&1; then
   exec bun run "$ENTRYPOINT" "$@"
 elif [ -x /usr/local/bun/bin/bun ]; then

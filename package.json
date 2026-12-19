@@ -11,6 +11,8 @@
     "verify:quint": "bash ./scripts/verify-quint.sh",
     "verify:z3": "node ./scripts/verify-z3.ts",
     "verify:lemmascript": "bun run ./scripts/verify-lemmascript.ts",
+    "verify:reachability": "bun run ./scripts/check-reachability.ts --strict",
+    "verify:reachability:update": "bun run ./scripts/check-reachability.ts --strict --out docs/reachability-graph.json",
     "verify:formal": "npm run verify:quint && npm run verify:z3 && npm run verify:lemmascript"
   },
   "engines": {
