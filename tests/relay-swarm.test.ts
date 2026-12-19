@@ -25,7 +25,6 @@ import {
   validateConfig,
   type ArtifactSnapshot,
   type JudgeConfig,
-  type JudgeDecision,
   type JudgeObservation,
   type LegLogEntry,
   type OptimizationDirection,
@@ -42,6 +41,80 @@ import {
 
 const PLUGIN_ROOT = path.resolve(import.meta.dir, '..');
 const RUN_MCP_SH = path.join(PLUGIN_ROOT, 'scripts', 'run-mcp.sh');
+
+// Resolve only a runtime-verified Git for Windows Bash; never use System32\bash.exe.
+let gitBash: string | undefined;
+let gitBashProbe = 'not run';
+function bashExecutable(): string {
+  if (process.platform !== 'win32') return 'bash';
+  if (gitBash) return gitBash;
+
+  const roots = new Set<string>();
+  const addRoot = (candidate: string | undefined): void => {
+    if (candidate) roots.add(path.resolve(candidate));
+  };
+  const git = Bun.which('git');
+  if (git) {
+    const gitDir = path.dirname(git);
+    addRoot(path.basename(gitDir).toLowerCase() === 'cmd' ? path.dirname(gitDir) : gitDir);
+  }
+  for (const root of [process.env.ProgramFiles, process.env['ProgramFiles(x86)']]) {
+    addRoot(root && path.join(root, 'Git'));
+  }
+  if (process.env.LOCALAPPDATA) addRoot(path.join(process.env.LOCALAPPDATA, 'Programs', 'Git'));
+  // Discover nonstandard installs exposed on PATH (Git\cmd or Git\bin).
+  for (const entry of (process.env.PATH ?? '').split(path.delimiter)) {
+    const normalized = path.normalize(entry);
+    const parent = path.basename(normalized).toLowerCase();
+    if (parent === 'cmd' || parent === 'bin') {
+      const root = path.dirname(normalized);
+      if (path.basename(root).toLowerCase() === 'git') addRoot(root);
+    }
+  }
+  // Git for Windows does not always expose its install root through PATH.
+  for (const key of [
+    'HKLM\\Software\\GitForWindows',
+    'HKLM\\Software\\WOW6432Node\\GitForWindows',
+    'HKCU\\Software\\GitForWindows',
+  ]) {
+    try {
+      const result = Bun.spawnSync(['reg.exe', 'query', key, '/v', 'InstallPath'], { timeout: 3_000 });
+      const match = result.stdout?.toString().match(/InstallPath\s+REG_SZ\s+(.+)\s*$/im);
+      if (result.success && match?.[1]) addRoot(match[1].trim());
+    } catch { /* Registry lookup is optional; continue with PATH and standard locations. */ }
+  }
+
+  const rejected: string[] = [];
+  for (const root of roots) {
+    for (const relative of ['bin/bash.exe', 'usr/bin/bash.exe']) {
+      const exe = path.join(root, relative);
+      if (!fs.existsSync(exe)) continue;
+      try {
+        const probe = Bun.spawnSync(
+          [exe, '--noprofile', '--norc', '-c',
+            '[[ -n $BASH_VERSION && $OSTYPE == msys* ]] && printf "GIT_BASH_OK:%s:%s" "$BASH_VERSION" "$OSTYPE"'],
+          { timeout: 10_000 },
+        );
+        gitBashProbe = JSON.stringify({
+          exe,
+          success: probe.success,
+          exitCode: probe.exitCode,
+          stdout: probe.stdout?.toString(),
+          stderr: probe.stderr?.toString(),
+          timedOut: probe.exitedDueToTimeout ?? false,
+        });
+        if (probe.success && /^GIT_BASH_OK:[^:]+:msys[^:]*$/.test(probe.stdout?.toString() ?? '')) {
+          gitBash = exe;
+          return exe;
+        }
+        rejected.push(gitBashProbe);
+      } catch (error) {
+        rejected.push(`${exe}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+  throw new Error(`No runtime-verified Git for Windows Bash found. git=${git ?? 'not on PATH'}; roots=${JSON.stringify([...roots])}; rejected=${JSON.stringify(rejected)}`);
+}
 
 const tempDirsToClean: string[] = [];
 const storesToClean: ArtifactStore[] = [];
@@ -527,7 +600,7 @@ describe('Pillar 2: Stateful Model Checking (ArtifactStore)', () => {
           },
         },
       );
-    });
+    }, 10_000); // Windows filesystem-heavy model runs can exceed Bun's 5 s default.
   }
 });
 
@@ -875,6 +948,7 @@ describe('Pillar 5: Deterministic Async Interleaving Fuzzing', () => {
 
   test('Scheduler global invariants hold across multiple fuzz seeds with stalls, timeouts, and tampering', async () => {
     const seeds = [0x1111, 0x2222, 0x3333, 0x4444];
+    let verifiedTimeouts = 0;
 
     for (const seed of seeds) {
       const rng = createMulberry32(seed);
@@ -901,7 +975,23 @@ describe('Pillar 5: Deterministic Async Interleaving Fuzzing', () => {
       const maxTotalLegs = rng.int(5, 8);
       const legBudgetUsd = 2.0;
       const globalBudgetUsd = Number((legBudgetUsd * rng.float(2.2, 4.5)).toFixed(2));
-      const legTimeoutMs = 250;
+      const legTimeoutMs = 1_500;
+
+      // Draw worker inputs before any async work. Evaluator completion order must
+      // never change which branch, score or cost belongs to a given leg.
+      const plan = Array.from({ length: maxTotalLegs }, (_, index) => {
+        const roll = rng.next();
+        const kind = roll < 0.2 ? 'stall' : roll < 0.35 ? 'timeout' : roll < 0.5 ? 'tamper' : 'valid';
+        const candidate = Number(rng.float(20, 120).toFixed(2));
+        const cost = Number(rng.float(0.2, kind === 'stall' ? 1 : 1.5).toFixed(3));
+        return { index, kind, candidate, cost, priority: rng.next() };
+      });
+      // Fix initial-wave order from the seed; all later leg inputs are preplanned
+      // by leg index, so completion timing cannot consume or shift random values.
+      const width = Math.min(concurrency, Math.ceil(globalBudgetUsd / legBudgetUsd), maxTotalLegs);
+      const order = plan.slice(0, width).toSorted((a, b) => a.priority - b.priority).map((p) => p.index);
+      const gates = order.map(() => Promise.withResolvers<void>());
+      const entered: number[] = [];
 
       const config: Partial<RelaySwarmConfig> = {
         evalCommand:
@@ -933,24 +1023,28 @@ describe('Pillar 5: Deterministic Async Interleaving Fuzzing', () => {
 
       let activeNow = 0;
       let maxObservedConcurrency = 0;
-      const tamperedLegIds = new Set<string>();
+      const workerSignals = new Map<number, AbortSignal>();
       const validImprovedCandidates: number[] = [50];
 
       const result = await scheduler.runSwarm(async (ctx, signal) => {
         activeNow += 1;
         maxObservedConcurrency = Math.max(maxObservedConcurrency, activeNow);
         try {
-          const delayMs = rng.int(5, 45);
-          await new Promise((r) => setTimeout(r, delayMs));
-
-          const roll = rng.next();
+          if (ctx.legIndex < width) {
+            if (ctx.legIndex === width - 1) {
+              queueMicrotask(() => { for (const i of order) gates[i]!.resolve(); });
+            }
+            await gates[ctx.legIndex]!.promise;
+          }
+          entered.push(ctx.legIndex);
+          workerSignals.set(ctx.legIndex, signal);
+          const { kind, candidate, cost } = plan[ctx.legIndex]!;
           const scoreFile = path.join(ctx.workspaceDir, 'score.txt');
 
-          if (roll < 0.2) {
+          if (kind === 'stall') {
             // Trigger judge micro-tuning stall -> abort/wipe
-            let lastDecision: JudgeDecision | null = null;
             for (let s = 0; s < 3; s++) {
-              lastDecision = await ctx.recordObservation({
+              await ctx.recordObservation({
                 score: 10,
                 diffLines: 1,
                 isStructuralChange: false,
@@ -958,24 +1052,17 @@ describe('Pillar 5: Deterministic Async Interleaving Fuzzing', () => {
               });
               if (signal.aborted) break;
             }
-            expect(lastDecision?.shouldWipe).toBe(true);
-            expect(signal.aborted).toBe(true);
             fs.writeFileSync(scoreFile, '1', 'utf8');
-            return { costUsd: Math.min(ctx.budgetUsd, rng.float(0.2, 1.0)) };
-          } else if (roll < 0.35) {
-            // Trigger leg timeout
+            return { costUsd: Math.min(ctx.budgetUsd, cost) };
+          } else if (kind === 'timeout') {
+            // Only the scheduler's real deadline can release this worker.
             await new Promise<void>((resolve) => {
-              const t = setTimeout(resolve, legTimeoutMs + 120);
-              signal.addEventListener('abort', () => {
-                clearTimeout(t);
-                resolve();
-              });
+              signal.addEventListener('abort', () => resolve(), { once: true });
             });
             fs.writeFileSync(scoreFile, '2', 'utf8');
             return { costUsd: Math.min(ctx.budgetUsd, 0.5) };
-          } else if (roll < 0.5) {
+          } else if (kind === 'tamper') {
             // Attempt tampering by replacing declared artifact with a symlink (runIsolatedEval marks tampered=true)
-            tamperedLegIds.add(ctx.legId);
             const targetOutside = path.join(dataDir, `evil-${ctx.legId}.txt`);
             fs.writeFileSync(targetOutside, '999999', 'utf8');
             fs.rmSync(scoreFile, { force: true });
@@ -983,11 +1070,10 @@ describe('Pillar 5: Deterministic Async Interleaving Fuzzing', () => {
             return { costUsd: Math.min(ctx.budgetUsd, 0.4) };
           } else {
             // Normal valid score (sometimes worse, sometimes better)
-            const candidate = Number(rng.float(20, 120).toFixed(2));
             fs.writeFileSync(scoreFile, String(candidate), 'utf8');
             validImprovedCandidates.push(candidate);
             return {
-              costUsd: Math.min(ctx.budgetUsd, Number(rng.float(0.2, 1.5).toFixed(3))),
+              costUsd: Math.min(ctx.budgetUsd, cost),
               architectureTag: `fuzz-${ctx.legIndex}`,
             };
           }
@@ -997,6 +1083,12 @@ describe('Pillar 5: Deterministic Async Interleaving Fuzzing', () => {
       });
 
       // Global invariants
+      const replay = `seed=0x${seed.toString(16)}`;
+      expect(entered.slice(0, width), replay).toEqual(order);
+      expect([...entered].sort((a, b) => a - b), replay).toEqual(
+        Array.from({ length: result.totalLegs }, (_, i) => i),
+      );
+      expect(result.legs.length, replay).toBe(result.totalLegs);
       expect(maxObservedConcurrency).toBeLessThanOrEqual(concurrency);
       expect(result.totalLegs).toBeLessThanOrEqual(maxTotalLegs);
       expect(result.spentBudgetUsd).toBeLessThanOrEqual(globalBudgetUsd + 1e-6);
@@ -1009,8 +1101,27 @@ describe('Pillar 5: Deterministic Async Interleaving Fuzzing', () => {
 
       // Tampered or worse scores never overwrite bestArtifact
       for (const leg of result.legs) {
-        if (tamperedLegIds.has(leg.legId)) {
-          expect(leg.tampered).toBe(true);
+        // Runner exceptions are caught by the scheduler, so assert outcomes here.
+        const { kind, candidate } = plan[leg.legIndex]!;
+        const label = `${replay} leg=${leg.legIndex}`;
+        if (kind === 'stall') {
+          expect(workerSignals.get(leg.legIndex)?.aborted, label).toBe(true);
+          expect(leg.status, label).toBe('aborted');
+          expect(leg.judgeDecision?.shouldWipe, label).toBe(true);
+        } else if (kind === 'timeout') {
+          const signal = workerSignals.get(leg.legIndex);
+          expect(signal?.aborted, label).toBe(true);
+          expect(signal?.reason?.message, label).toBe('leg_timeout');
+          expect(leg.status, label).toBe('timed_out');
+          expect(leg.wiped, label).toBe(true);
+          expect(leg.evalResult, label).toBeNull();
+          verifiedTimeouts++;
+        } else if (kind === 'tamper') {
+          expect(leg.tampered, label).toBe(true);
+        } else {
+          expect(leg.finalScore, label).toBe(candidate);
+        }
+        if (kind !== 'valid') {
           expect(leg.improved).toBe(false);
           expect(leg.publishedArtifactId).toBeNull();
         }
@@ -1020,7 +1131,8 @@ describe('Pillar 5: Deterministic Async Interleaving Fuzzing', () => {
       expect(result.bestArtifact!.score).toBe(maxValid);
       expect(result.bestArtifact!.score).toBeGreaterThanOrEqual(50);
     }
-  });
+    expect(verifiedTimeouts).toBeGreaterThan(0);
+  }, 30_000); // Four seeds share this test; each real leg timeout still takes 1.5 s.
 });
 
 // ---------------------------------------------------------------------------
@@ -1032,7 +1144,7 @@ describe('Pillar 6: End-to-End MCP Stdio Smoke Test', () => {
     const seedDir = createTempDir('rs-mcp-seed-');
     fs.writeFileSync(path.join(seedDir, 'score.txt'), '10', 'utf8');
 
-    const child = spawn('bash', [RUN_MCP_SH], {
+    const child = spawn(bashExecutable(), [RUN_MCP_SH], {
       cwd: PLUGIN_ROOT,
       env: { ...process.env, RELAY_SWARM_DATA_DIR: dataDir },
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -1452,7 +1564,7 @@ describe('Round 2 Additions', () => {
     fs.writeFileSync(scriptCopy, patchedScript, 'utf8');
     fs.chmodSync(scriptCopy, 0o755);
 
-    const res = Bun.spawnSync(['bash', scriptCopy], {
+    const res = Bun.spawnSync([bashExecutable(), scriptCopy], {
       env: {
         PATH: `${mockBin}:/usr/bin:/bin`,
         HOME: mockDir,

@@ -3,8 +3,10 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import * as readline from 'node:readline';
 import * as crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 
 import type {
+  EvalResult,
   JudgeDecision,
   JudgeObservation,
   LegLogEntry,
@@ -108,9 +110,153 @@ function readArtifactFiles(rootDir: string, artifactPaths: string[]): Record<str
   return files;
 }
 
-const DEFAULT_DATA_DIR = process.env.RELAY_SWARM_DATA_DIR
-  ? path.resolve(process.env.RELAY_SWARM_DATA_DIR)
-  : path.join(os.homedir(), '.relay-swarm');
+export const MCP_SERVER_VERSION = '0.1.0';
+
+export interface DataDirEnvironment {
+  [key: string]: string | undefined;
+  RELAY_SWARM_DATA_DIR?: string | undefined;
+  PLUGIN_DATA?: string | undefined;
+}
+
+/**
+ * Resolve persistent relay state in host-neutral priority order:
+ * RELAY_SWARM_DATA_DIR > PLUGIN_DATA > ~/.relay-swarm.
+ */
+export function resolveDataDir(
+  env: DataDirEnvironment = process.env,
+  homeDir: string = os.homedir(),
+): string {
+  for (const candidate of [env.RELAY_SWARM_DATA_DIR, env.PLUGIN_DATA]) {
+    if (typeof candidate === 'string' && candidate.trim() !== '') {
+      return path.resolve(candidate.trim());
+    }
+  }
+  return path.resolve(homeDir, '.relay-swarm');
+}
+
+/** Compare two entry paths with host-appropriate case and separator semantics. */
+export function sameEntryPath(
+  left: string,
+  right: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const pathImpl = platform === 'win32' ? path.win32 : path.posix;
+  const normalizedLeft = pathImpl.resolve(left);
+  const normalizedRight = pathImpl.resolve(right);
+  return platform === 'win32'
+    ? normalizedLeft.toLowerCase() === normalizedRight.toLowerCase()
+    : normalizedLeft === normalizedRight;
+}
+
+/**
+ * Detect direct execution without URL.pathname: fileURLToPath preserves
+ * Windows drive letters and decodes percent-encoded characters correctly.
+ */
+export function isDirectEntrypoint(
+  metaUrl: string,
+  argvEntry: string | undefined,
+  bunMain?: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  try {
+    if (!argvEntry && bunMain === undefined) {
+      return false;
+    }
+    if (bunMain === metaUrl) {
+      return true;
+    }
+    const modulePath = platform === 'win32'
+      ? fileURLToPath(metaUrl, { windows: true })
+      : fileURLToPath(metaUrl);
+    if (argvEntry && sameEntryPath(modulePath, argvEntry, platform)) {
+      return true;
+    }
+    if (bunMain) {
+      const bunPath = bunMain.startsWith('file://')
+        ? (platform === 'win32'
+          ? fileURLToPath(bunMain, { windows: true })
+          : fileURLToPath(bunMain))
+        : bunMain;
+      if (sameEntryPath(modulePath, bunPath, platform)) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Validate explicit JudgeObservation inputs. Returns null when observations are
+ * absent or an empty array (meaning the server should derive them automatically).
+ */
+export function validateJudgeObservations(value: unknown): JudgeObservation[] | null {
+  if (value === undefined) return null;
+  if (!Array.isArray(value)) {
+    throw new Error('Invalid observations: expected an array of JudgeObservation objects.');
+  }
+  if (value.length === 0) return null;
+
+  return value.map((raw, index) => {
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error(`Invalid observations[${index}]: expected an object.`);
+    }
+    const item = raw as Record<string, unknown>;
+    if (
+      typeof item.step !== 'number' ||
+      !Number.isFinite(item.step) ||
+      !Number.isInteger(item.step) ||
+      item.step < 0
+    ) {
+      throw new Error(`Invalid observations[${index}].step: expected a finite integer >= 0.`);
+    }
+    if (typeof item.score !== 'number' || !Number.isFinite(item.score)) {
+      throw new Error(`Invalid observations[${index}].score: expected a finite number.`);
+    }
+    if (
+      typeof item.diffLines !== 'number' ||
+      !Number.isFinite(item.diffLines) ||
+      !Number.isInteger(item.diffLines) ||
+      item.diffLines < 0
+    ) {
+      throw new Error(`Invalid observations[${index}].diffLines: expected a finite integer >= 0.`);
+    }
+    if (typeof item.isStructuralChange !== 'boolean') {
+      throw new Error(`Invalid observations[${index}].isStructuralChange: expected a boolean.`);
+    }
+    if (typeof item.actionSummary !== 'string') {
+      throw new Error(`Invalid observations[${index}].actionSummary: expected a string.`);
+    }
+    return {
+      step: item.step,
+      score: item.score,
+      diffLines: item.diffLines,
+      isStructuralChange: item.isStructuralChange,
+      actionSummary: item.actionSummary,
+    };
+  });
+}
+
+/** Extract added + removed line count from computeSimpleDiffSummary output. */
+export function countDiffLines(diffSummary: string): number {
+  const match = /\(\+(\d+)\/-(\d+) lines/.exec(diffSummary);
+  if (!match) return 0;
+  return Number(match[1] ?? 0) + Number(match[2] ?? 0);
+}
+
+/**
+ * Changes below this threshold are treated as micro-tuning rather than a
+ * structural rewrite. A one-line replacement counts as 2 diff lines
+ * (+1/-1), so single-line parameter tweaks are intentionally non-structural.
+ */
+export const STRUCTURAL_DIFF_LINE_THRESHOLD = 4;
+
+export function isStructuralDiffLineCount(diffLines: number): boolean {
+  return Number.isFinite(diffLines) && diffLines >= STRUCTURAL_DIFF_LINE_THRESHOLD;
+}
+
+export const ACTIVE_LEG_STATE_FILENAME = 'active-legs.json';
 
 function logError(message: string): void {
   process.stderr.write(`[relay-swarm-mcp] ${message}\n`);
@@ -175,9 +321,14 @@ class RelayMcpServerState {
   private legCounter = 0;
   private spentBudgetUsd = 0;
   private activeLegs = new Map<string, ActiveLegRecord>();
+  // A Stop hint belongs to this server, not to the entire shared data directory.
+  private activeMarker?: string;
+  private observationFloor = 0;
 
   constructor(initialDataDir?: string) {
-    this.dataDir = initialDataDir ? path.resolve(initialDataDir) : DEFAULT_DATA_DIR;
+    this.dataDir = initialDataDir && initialDataDir.trim()
+      ? path.resolve(initialDataDir.trim())
+      : resolveDataDir();
     fs.mkdirSync(this.dataDir, { recursive: true });
     this.config = this.safeLoadConfig(this.dataDir);
     this.store = new ArtifactStore(
@@ -207,6 +358,7 @@ class RelayMcpServerState {
   }
 
   private rebindDataDir(newDir: string): void {
+    this.dispose();
     this.dataDir = path.resolve(newDir);
     fs.mkdirSync(this.dataDir, { recursive: true });
     this.store = new ArtifactStore(
@@ -216,10 +368,72 @@ class RelayMcpServerState {
       this.config.seed,
     );
     this.logger = new RelayLogger(this.dataDir);
+    this.observationFloor = this.logger.readAll().length;
     this.totalLegs = 0;
     this.legCounter = 0;
     this.spentBudgetUsd = 0;
+  }
+
+  /** Atomically publish only this instance's legs; never overwrite a peer's marker. */
+  private persistActiveLegState(): void {
+    if (this.activeLegs.size === 0) {
+      if (this.activeMarker) fs.rmSync(this.activeMarker, { force: true });
+      this.activeMarker = undefined;
+      return;
+    }
+    fs.mkdirSync(this.dataDir, { recursive: true });
+    const payload = {
+      version: 1,
+      ownerPid: process.pid,
+      updatedAt: new Date().toISOString(),
+      legs: [...this.activeLegs.values()].map((leg) => ({
+        legId: leg.legId,
+        workerId: leg.workerId,
+        legIndex: leg.legIndex,
+        workspaceDir: leg.workspaceDir,
+        startedAt: leg.startedAt,
+      })),
+    };
+    const target = this.activeMarker ?? path.join(this.dataDir, `active-legs.${crypto.randomUUID()}.json`);
+    const tmpPath = `${target}.${process.pid}.tmp`;
+    try {
+      fs.writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+      if (!this.activeMarker) {
+        // Claim the legacy name only if vacant. A hard link publishes the complete
+        // file atomically, unlike checking existsSync before a replacing rename.
+        const legacy = path.join(this.dataDir, ACTIVE_LEG_STATE_FILENAME);
+        try {
+          fs.linkSync(tmpPath, legacy);
+          this.activeMarker = legacy;
+          return;
+        } catch (err) {
+          // Occupied slot or a filesystem without hard links: use our private name.
+          const code = (err as NodeJS.ErrnoException).code;
+          if (!['EEXIST', 'EPERM', 'ENOTSUP', 'ENOSYS'].includes(code ?? '')) throw err;
+        }
+      }
+      fs.renameSync(tmpPath, target);
+      this.activeMarker = target;
+    } finally {
+      fs.rmSync(tmpPath, { force: true });
+    }
+  }
+
+  /** Best-effort state update for lifecycle cleanup paths. */
+  private syncActiveLegState(): void {
+    try {
+      this.persistActiveLegState();
+    } catch (err) {
+      logError(
+        `Failed to persist active leg state: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  public dispose(): void {
     this.activeLegs.clear();
+    this.syncActiveLegState();
+    this.activeMarker = undefined;
   }
 
   private isOwnedWorkspaceDir(workspaceDir: string): boolean {
@@ -342,6 +556,7 @@ class RelayMcpServerState {
     };
     fs.mkdirSync(this.dataDir, { recursive: true });
     fs.writeFileSync(stopFlagPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+    this.syncActiveLegState();
     this.tryWriteRunReport();
 
     return {
@@ -529,6 +744,16 @@ class RelayMcpServerState {
       startMs: Date.now(),
     };
     this.activeLegs.set(legId, record);
+    try {
+      this.persistActiveLegState();
+    } catch (err) {
+      this.activeLegs.delete(legId);
+      this.syncActiveLegState();
+      safeWipeDir(workspaceDir);
+      throw new Error(
+        `Failed to persist active leg state: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
 
     return {
       legId,
@@ -542,6 +767,89 @@ class RelayMcpServerState {
       timeoutMs: this.config.legTimeoutMs,
       peerMessages: [], // strict isolation by default
     };
+  }
+
+  /** Build a legal JudgeObservation trajectory from current-run history and this evaluation. */
+  private buildAutoJudgeObservations(input: {
+    legId: string;
+    record: ActiveLegRecord | undefined;
+    diffSummary: string;
+    evalResult: EvalResult;
+    evalValid: boolean;
+    architectureTag: string | undefined;
+  }): JudgeObservation[] {
+    const { legId, record, diffSummary, evalResult, evalValid, architectureTag } = input;
+    const observations: JudgeObservation[] = [];
+    const allPriorEntries = this.logger.readAll().slice(this.observationFloor);
+    // Failed, timed-out, canceled, tampered, or judge-wiped legs are not valid
+    // score observations and must never masquerade as stagnant progress.
+    const priorEntries = allPriorEntries.filter((entry) => {
+      if (entry.status !== 'completed' || entry.wiped || entry.tampered) return false;
+      if (
+        !entry.evalResult ||
+        entry.evalResult.exitCode !== 0 ||
+        entry.evalResult.tampered
+      ) {
+        return false;
+      }
+      const score = entry.finalScore ?? entry.evalResult.score;
+      return typeof score === 'number' && Number.isFinite(score);
+    });
+    let lastFiniteScore = 0;
+
+    const initialBaseline = record?.baselineScore;
+    if (
+      priorEntries.length === 0 &&
+      typeof initialBaseline === 'number' &&
+      Number.isFinite(initialBaseline)
+    ) {
+      observations.push({
+        step: 0,
+        score: initialBaseline,
+        diffLines: 0,
+        isStructuralChange: false,
+        actionSummary: `baseline before ${legId || 'external'}`,
+      });
+      lastFiniteScore = initialBaseline;
+    }
+
+    for (const entry of priorEntries) {
+      const summary = typeof entry.diffSummary === 'string' ? entry.diffSummary : 'no changes';
+      const diffLines = countDiffLines(summary);
+      const score = entry.finalScore ?? entry.evalResult?.score ?? lastFiniteScore;
+      lastFiniteScore = score;
+      observations.push({
+        step: observations.length,
+        score,
+        diffLines,
+        isStructuralChange: isStructuralDiffLineCount(diffLines),
+        actionSummary: `${entry.legId}: ${entry.status}${entry.improved ? ' improved' : ''}; ${summary}`,
+      });
+    }
+
+    const bestScore = this.store.getBest()?.score;
+    const fallbackScore =
+      typeof record?.baselineScore === 'number' && Number.isFinite(record.baselineScore)
+        ? record.baselineScore
+        : typeof bestScore === 'number' && Number.isFinite(bestScore)
+          ? bestScore
+          : lastFiniteScore;
+    const currentScore = evalValid && Number.isFinite(evalResult.score)
+      ? evalResult.score
+      : fallbackScore;
+    const currentDiffLines = countDiffLines(diffSummary);
+    const outcomeSummary = evalValid
+      ? `score=${evalResult.score}`
+      : `eval_failed=${evalResult.error ?? `exit ${evalResult.exitCode}`}`;
+    observations.push({
+      step: observations.length,
+      score: Number.isFinite(currentScore) ? currentScore : 0,
+      diffLines: currentDiffLines,
+      isStructuralChange: isStructuralDiffLineCount(currentDiffLines),
+      actionSummary:
+        `${legId || 'external'}${architectureTag ? ` [${architectureTag}]` : ''}: ${outcomeSummary}; ${diffSummary}`,
+    });
+    return observations;
   }
 
   public async handleCommitLeg(args: Record<string, unknown>): Promise<unknown> {
@@ -559,9 +867,7 @@ class RelayMcpServerState {
       ? args.costUsd
       : 0;
     const architectureTag = typeof args.architectureTag === 'string' ? args.architectureTag : undefined;
-    const observations = Array.isArray(args.observations)
-      ? (args.observations as JudgeObservation[])
-      : [];
+    const explicitObservations = validateJudgeObservations(args.observations);
 
     let wiped = false;
     let judgeDecision: JudgeDecision | null = null;
@@ -624,17 +930,6 @@ class RelayMcpServerState {
         };
       }
 
-      if (observations.length > 0 && record) {
-        judgeDecision = await this.judge.evaluate(
-          observations,
-          this.config.judge,
-          this.config.direction,
-        );
-        if (judgeDecision.shouldWipe) {
-          wiped = true;
-        }
-      }
-
       const evalResult = await runIsolatedEval({
         evalCommand: this.config.evalCommand,
         workspaceDir,
@@ -649,13 +944,36 @@ class RelayMcpServerState {
         evalResult.exitCode === 0 &&
         !tampered &&
         Number.isFinite(evalResult.score);
-
-      let publishedArtifact = null;
-      const improved =
+      const wouldImprove =
         evalValid &&
         (currentBest === null || isBetterScore(evalResult.score, currentBest.score, this.config.direction));
 
-      if (improved) {
+      // Invalid evaluations (tamper, non-zero exit, timeout, cancellation) are
+      // terminal failures. Do not fabricate a score observation or let the
+      // stall judge reclassify them as an aborted/wiped leg.
+      if (evalValid) {
+        const effectiveObservations = explicitObservations ?? this.buildAutoJudgeObservations({
+          legId,
+          record,
+          diffSummary,
+          evalResult,
+          evalValid,
+          architectureTag,
+        });
+        judgeDecision = await this.judge.evaluate(
+          effectiveObservations,
+          this.config.judge,
+          this.config.direction,
+        );
+        if (judgeDecision.shouldWipe) {
+          wiped = true;
+        }
+      } else {
+        judgeDecision = null;
+      }
+
+      let publishedArtifact = null;
+      if (wouldImprove && !wiped) {
         publishedArtifact = this.store.publish({
           legId: legId || 'external',
           workerId: record?.workerId ?? 0,
@@ -687,15 +1005,18 @@ class RelayMcpServerState {
         startedAt: record?.startedAt ?? new Date().toISOString(),
         finishedAt: new Date().toISOString(),
         durationMs: record ? Date.now() - record.startMs : 0,
-        status: wiped ? 'aborted' : tampered || !evalValid ? 'failed' : 'completed',
+        // Failure/tamper takes precedence over any wipe state so failed
+        // evaluations can never be reported as aborted stalls.
+        status: tampered || !evalValid ? 'failed' : wiped ? 'aborted' : 'completed',
       };
 
       this.logger.append(entry);
       this.tryWriteRunReport();
-      return { entry, evalResult, publishedArtifact };
+      return { entry, evalResult, publishedArtifact, judgeDecision };
     } finally {
       if (record) {
         this.activeLegs.delete(record.legId);
+        this.syncActiveLegState();
       }
       if (isOwnedWorkspace) {
         safeWipeDir(workspaceDir);
@@ -769,7 +1090,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'relay_commit_leg',
-    description: 'Evaluate a finished leg workspace via runIsolatedEval, run stall judge check, optionally publish improved clean artifact, wipe workspace, and append log entry.',
+    description: 'Evaluate a finished leg workspace via runIsolatedEval, run the stall judge (auto-deriving observations from run history when omitted), publish improved artifacts unless stalled, wipe workspace, append a log entry, and return judgeDecision.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -777,7 +1098,21 @@ const TOOL_DEFINITIONS = [
         workspaceDir: { type: 'string', description: 'Optional explicit workspace dir fallback.' },
         costUsd: { type: 'number', description: 'Actual cost spent during this leg.' },
         architectureTag: { type: 'string', description: 'Optional tag describing the approach tried.' },
-        observations: { type: 'array', description: 'Optional array of JudgeObservation records.' },
+        observations: {
+          type: 'array',
+          description: 'Optional explicit JudgeObservation trajectory. When omitted or empty, the server derives observations from current-run logs and this evaluation.',
+          items: {
+            type: 'object',
+            properties: {
+              step: { type: 'integer', minimum: 0 },
+              score: { type: 'number' },
+              diffLines: { type: 'integer', minimum: 0 },
+              isStructuralChange: { type: 'boolean' },
+              actionSummary: { type: 'string' },
+            },
+            required: ['step', 'score', 'diffLines', 'isStructuralChange', 'actionSummary'],
+          },
+        },
       },
       required: ['legId'],
     },
@@ -846,7 +1181,7 @@ export function startMcpServer(initialDataDir?: string): void {
             },
             serverInfo: {
               name: 'relay-swarm',
-              version: '1.0.0',
+              version: MCP_SERVER_VERSION,
             },
           },
         });
@@ -993,6 +1328,7 @@ export function startMcpServer(initialDataDir?: string): void {
       if (inFlight.size > 0) {
         await Promise.allSettled([...inFlight]);
       }
+      state.dispose();
       process.exit(0);
     })();
   });
@@ -1005,15 +1341,11 @@ export function startMcpServer(initialDataDir?: string): void {
   });
 }
 
-// Direct entrypoint detection for both Bun and Node
+// Direct entrypoint detection for both Bun and Node (cross-platform, including Windows drive paths).
 const isMain = (() => {
   try {
-    if (typeof (globalThis as { Bun?: { main?: string } }).Bun !== 'undefined') {
-      return (globalThis as { Bun?: { main?: string } }).Bun?.main === import.meta.url ||
-        (process.argv[1] !== undefined && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname));
-    }
-    return process.argv[1] !== undefined &&
-      path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname);
+    const bunRuntime = (globalThis as { Bun?: { main?: string } }).Bun;
+    return isDirectEntrypoint(import.meta.url, process.argv[1], bunRuntime?.main);
   } catch {
     return false;
   }

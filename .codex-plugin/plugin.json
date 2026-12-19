@@ -1,0 +1,47 @@
+{
+  "name": "relay-swarm",
+  "version": "0.1.0",
+  "description": "Run isolated, clean-artifact multi-agent relay swarms using Paradigm scaling laws, stall-judge termination, and reproducible evaluation gates.",
+  "author": {
+    "name": "Lance",
+    "url": "https://github.com/lance-donif"
+  },
+  "homepage": "https://github.com/lance-donif/relay-swarm",
+  "repository": "https://github.com/lance-donif/relay-swarm",
+  "license": "MIT",
+  "keywords": [
+    "swarm",
+    "relay",
+    "optimization",
+    "paradigm",
+    "nanoclimb",
+    "multi-agent",
+    "mcp"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Relay Swarm",
+    "shortDescription": "Run isolated relay swarms",
+    "longDescription": "Relay Swarm adds a zero-ceremony Codex skill, local stdio MCP server, and bundled Codex lifecycle hooks for isolated, clean-artifact relay optimization. The coordinator snapshots a baseline, prepares independent legs, verifies candidates with a reproducible evaluation command, runs stall judging, and promotes only strictly improved artifacts. PreToolUse protects the read-only artifact store; Stop prevents abandoning an active leg until it is committed or explicitly stopped.",
+    "developerName": "Lance",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Run isolated relay optimization swarms",
+      "Evaluate and promote clean artifacts",
+      "Inspect status, logs, reports, and the Swarm/Hive panel"
+    ],
+    "websiteURL": "https://github.com/lance-donif/relay-swarm",
+    "supportURL": "https://github.com/lance-donif/relay-swarm/issues",
+    "defaultPrompt": [
+      "Use $relay-swarm:relay-swarm to optimize this repository's target artifact.",
+      "Use $relay-swarm:relay-swarm to show the current relay board.",
+      "Use $relay-swarm:relay-swarm to generate the Swarm/Hive panel."
+    ],
+    "brandColor": "#B45309",
+    "brandColorDark": "#F59E0B",
+    "composerIcon": "./assets/logo.svg",
+    "logo": "./assets/logo.svg"
+  },
+  "hooks": "./hooks/hooks.json"
+}

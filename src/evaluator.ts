@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import * as os from "node:os";
 import * as crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import type { EvalResult } from "./types.ts";
@@ -16,6 +17,8 @@ export interface IsolatedEvalParams {
   maxOutputBytes?: number;
   env?: Record<string, string>;
   evalHarnessDir?: string;
+  /** Optional cooperative cancellation signal for long-running evaluations. */
+  signal?: AbortSignal;
 }
 
 interface HarnessEntry {
@@ -354,6 +357,195 @@ export function parseScore(rawOutput: string): number | null {
   return null;
 }
 
+export interface ShellLaunchSpec {
+  command: string;
+  args: string[];
+  detached: boolean;
+  windowsVerbatimArguments?: boolean;
+}
+
+/**
+ * Select a host-native shell without assuming POSIX tools on Windows.
+ * On Windows, cmd.exe receives the command wrapped in one outer quote pair with
+ * raw argv semantics so inner quotes and special characters survive intact;
+ * this also supports commands beginning with a quoted executable path.
+ */
+export function getShellLaunchSpec(
+  evalCommand: string,
+  platform: NodeJS.Platform = process.platform,
+): ShellLaunchSpec {
+  if (platform === "win32") {
+    return {
+      command: "cmd.exe",
+      args: ["/d", "/s", "/c", `"${evalCommand}"`],
+      detached: false,
+      windowsVerbatimArguments: true,
+    };
+  }
+  return {
+    command: "sh",
+    args: ["-c", evalCommand],
+    detached: true,
+  };
+}
+
+/**
+ * Resolve and create the base directory for isolated evaluations.
+ * Honors TMPDIR when explicitly set, otherwise uses the cross-platform OS temp
+ * directory (never a hard-coded "/tmp").
+ */
+export function resolveEvalTempBase(env: NodeJS.ProcessEnv = process.env): string {
+  const configured = typeof env.TMPDIR === "string" ? env.TMPDIR.trim() : "";
+  const base = path.resolve(configured.length > 0 ? configured : os.tmpdir());
+  fs.mkdirSync(base, { recursive: true });
+  return base;
+}
+
+interface TerminableChild {
+  pid?: number | undefined;
+  kill(signal?: NodeJS.Signals | number): boolean;
+}
+
+function safeKillDirect(child: TerminableChild, signal: NodeJS.Signals): string | null {
+  try {
+    child.kill(signal);
+    return null;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ESRCH") return null;
+    return err instanceof Error ? err.message : String(err);
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+interface TaskkillResult {
+  ok: boolean;
+  detail?: string;
+}
+
+function runTaskkillAsync(executable: string, pid: number): Promise<TaskkillResult> {
+  return new Promise((resolve) => {
+    let finished = false;
+    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+    let stderrText = "";
+    const finish = (result: TaskkillResult): void => {
+      if (finished) return;
+      finished = true;
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+      resolve(result);
+    };
+
+    let killer;
+    try {
+      killer = spawn(executable, ["/PID", String(pid), "/T", "/F"], {
+        stdio: ["ignore", "ignore", "pipe"],
+        windowsHide: true,
+      });
+    } catch (err) {
+      finish({ ok: false, detail: err instanceof Error ? err.message : String(err) });
+      return;
+    }
+
+    killer.stderr?.on("data", (chunk: Buffer) => {
+      stderrText = `${stderrText}${chunk.toString("utf8")}`.slice(-4096);
+    });
+    killer.on("error", (err: Error) => {
+      finish({ ok: false, detail: err.message });
+    });
+    killer.on("close", (code: number | null, signal: NodeJS.Signals | null) => {
+      if (code === 0) {
+        finish({ ok: true });
+        return;
+      }
+      const detail = `taskkill exited with code ${String(code)}${signal ? ` (signal ${signal})` : ""}${stderrText.trim() ? `: ${stderrText.trim()}` : ""}`;
+      finish({ ok: false, detail });
+    });
+    timeoutHandle = setTimeout(() => {
+      try {
+        killer.kill("SIGKILL");
+      } catch {
+        // Best effort.
+      }
+      finish({ ok: false, detail: "taskkill did not complete within 20000ms" });
+    }, 20000);
+    timeoutHandle.unref?.();
+  });
+}
+
+/**
+ * Terminate a child and its descendants and do not resolve until termination
+ * has been attempted to completion. POSIX uses a detached process group.
+ * Windows waits for taskkill /T /F asynchronously, verifies the root PID is
+ * gone, retries failures, and only then falls back to a direct kill.
+ */
+export async function terminateProcessTree(
+  child: TerminableChild,
+  signal: NodeJS.Signals,
+  platform: NodeJS.Platform = process.platform,
+): Promise<string | null> {
+  const pid = child.pid;
+  if (platform !== "win32") {
+    if (typeof pid === "number" && pid > 0) {
+      try {
+        process.kill(-pid, signal);
+        return null;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === "ESRCH") return null;
+      }
+    }
+    return safeKillDirect(child, signal);
+  }
+
+  if (typeof pid !== "number" || !Number.isFinite(pid) || pid <= 0) {
+    return safeKillDirect(child, "SIGKILL");
+  }
+
+  const systemRoot = process.env.SystemRoot ?? process.env.WINDIR ?? "C:\\Windows";
+  const bundledTaskkill = path.join(systemRoot, "System32", "taskkill.exe");
+  let executable = fs.existsSync(bundledTaskkill) ? bundledTaskkill : "taskkill";
+  let lastDetail = "unknown taskkill failure";
+
+  const waitForExit = async (waitMs: number): Promise<boolean> => {
+    const deadline = Date.now() + waitMs;
+    while (Date.now() < deadline) {
+      if (!isPidAlive(pid)) return true;
+      await sleep(50);
+    }
+    return !isPidAlive(pid);
+  };
+
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const result = await runTaskkillAsync(executable, pid);
+    if (result.ok) {
+      if (await waitForExit(3000)) return null;
+      lastDetail = `taskkill reported success but PID ${pid} is still alive`;
+    } else {
+      lastDetail = result.detail ?? "taskkill failed";
+      if (!isPidAlive(pid)) return null;
+      if (attempt === 1 && executable !== "taskkill" && /ENOENT|not found|no such file/i.test(lastDetail)) {
+        executable = "taskkill";
+      }
+    }
+    if (attempt < 3) await sleep(100 * attempt);
+  }
+
+  const fallbackError = safeKillDirect(child, "SIGKILL");
+  if (await waitForExit(1500)) return null;
+  return `Windows process-tree termination failed for PID ${pid}: ${lastDetail}${fallbackError ? `; direct kill fallback: ${fallbackError}` : "; direct kill fallback could not kill the process"}`;
+}
+
 /**
  * Execute an objective evaluation command inside a fresh, isolated temporary directory.
  * Copies only declared artifactPaths and optional read-only evalHarnessDir, verifies
@@ -379,11 +571,23 @@ export async function runIsolatedEval(params: IsolatedEvalParams): Promise<EvalR
       ? Math.floor(params.maxOutputBytes)
       : DEFAULT_MAX_OUTPUT_BYTES;
 
-  const tmpBase = process.env.TMPDIR || "/tmp";
   let evalDir: string | null = null;
   const startedAt = Date.now();
 
   try {
+    if (params.signal?.aborted) {
+      return {
+        score: Number.NaN,
+        rawOutput: "",
+        stderr: "",
+        durationMs: Date.now() - startedAt,
+        exitCode: -1,
+        tampered: false,
+        error: "Evaluation canceled.",
+      };
+    }
+
+    const tmpBase = resolveEvalTempBase();
     evalDir = fs.mkdtempSync(path.join(tmpBase, "relay-swarm-eval-"));
 
     // 1. Copy only declared artifact paths from workspaceDir into isolated evalDir.
@@ -468,53 +672,85 @@ export async function runIsolatedEval(params: IsolatedEvalParams): Promise<EvalR
 
     // 3. Execute evalCommand in the isolated directory with a hard timeout.
     const execEnv: NodeJS.ProcessEnv = { ...process.env, ...env };
+    const shell = getShellLaunchSpec(evalCommand);
     const execResult = await new Promise<{
       stdout: string;
       stderr: string;
       exitCode: number;
       timedOut: boolean;
+      canceled: boolean;
     }>((resolve) => {
       const stdoutBuf = createTailBuffer(maxOutputBytes);
       const stderrBuf = createTailBuffer(maxOutputBytes);
       let timedOut = false;
+      let canceled = false;
       let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
       let killTimer: ReturnType<typeof setTimeout> | null = null;
+      let abortListener: (() => void) | null = null;
+      let terminationPromise: Promise<void> | null = null;
 
-      const isPosix = process.platform !== "win32";
-      const child = spawn("sh", ["-c", evalCommand], {
+      const child = spawn(shell.command, shell.args, {
         cwd: evalDir!,
         env: execEnv,
         stdio: ["ignore", "pipe", "pipe"],
-        detached: isPosix,
+        detached: shell.detached,
+        windowsHide: true,
+        ...(shell.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       });
 
-      const killProcessTree = (signal: NodeJS.Signals): void => {
-        if (child.pid !== undefined && isPosix) {
-          try {
-            process.kill(-child.pid, signal);
-            return;
-          } catch (err) {
-            const code = (err as NodeJS.ErrnoException).code;
-            if (code === "ESRCH") return;
-          }
-        }
-        try {
-          child.kill(signal);
-        } catch (err) {
-          const code = (err as NodeJS.ErrnoException).code;
-          if (code === "ESRCH") return;
+      const appendTerminationDiagnostic = (message: string | null): void => {
+        if (message) {
+          stderrBuf.append(Buffer.from(`\n[relay-swarm evaluator] ${message}\n`, "utf8"));
         }
       };
 
-      const timer = setTimeout(() => {
-        timedOut = true;
-        killProcessTree("SIGTERM");
+      const finish = (exitCode: number) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        const finalize = () => {
+          if (killTimer) clearTimeout(killTimer);
+          if (abortListener && params.signal) {
+            params.signal.removeEventListener("abort", abortListener);
+          }
+          resolve({
+            stdout: stdoutBuf.toString(),
+            stderr: stderrBuf.toString(),
+            exitCode,
+            timedOut,
+            canceled,
+          });
+        };
+        if (terminationPromise) {
+          void terminationPromise.then(finalize, finalize);
+        } else {
+          finalize();
+        }
+      };
+
+      const triggerTermination = (): Promise<void> => {
+        if (terminationPromise) return terminationPromise;
         child.stdout?.destroy();
         child.stderr?.destroy();
-        killTimer = setTimeout(() => {
-          killProcessTree("SIGKILL");
-        }, KILL_GRACE_MS);
-      }, timeoutMs);
+        if (process.platform === "win32") {
+          // taskkill /T /F already force-kills the full tree; wait for it to complete before returning.
+          terminationPromise = terminateProcessTree(child, "SIGKILL").then((diagnostic) => {
+            appendTerminationDiagnostic(diagnostic);
+          });
+          return terminationPromise;
+        }
+        terminationPromise = terminateProcessTree(child, "SIGTERM").then((diagnostic) => {
+          appendTerminationDiagnostic(diagnostic);
+          killTimer = setTimeout(() => {
+            void terminateProcessTree(child, "SIGKILL").then((killDiagnostic) => {
+              appendTerminationDiagnostic(killDiagnostic);
+            });
+          }, KILL_GRACE_MS);
+          killTimer.unref?.();
+        });
+        return terminationPromise;
+      };
 
       child.stdout.on("data", (chunk: Buffer) => {
         stdoutBuf.append(chunk);
@@ -524,19 +760,6 @@ export async function runIsolatedEval(params: IsolatedEvalParams): Promise<EvalR
         stderrBuf.append(chunk);
       });
 
-      const finish = (exitCode: number) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        if (killTimer) clearTimeout(killTimer);
-        resolve({
-          stdout: stdoutBuf.toString(),
-          stderr: stderrBuf.toString(),
-          exitCode,
-          timedOut,
-        });
-      };
-
       child.on("error", (err) => {
         stderrBuf.append(Buffer.from(`\n${err.message}`, "utf8"));
         finish(-1);
@@ -545,6 +768,22 @@ export async function runIsolatedEval(params: IsolatedEvalParams): Promise<EvalR
       child.on("close", (code) => {
         finish(code ?? -1);
       });
+
+      timer = setTimeout(() => {
+        if (settled || canceled) return;
+        timedOut = true;
+        triggerTermination();
+      }, timeoutMs);
+
+      if (params.signal) {
+        abortListener = () => {
+          if (settled || canceled) return;
+          canceled = true;
+          triggerTermination();
+        };
+        params.signal.addEventListener("abort", abortListener, { once: true });
+        if (params.signal.aborted) abortListener();
+      }
     });
 
     // 4. Verify harness integrity post-execution if evalHarnessDir was provided.
@@ -559,15 +798,21 @@ export async function runIsolatedEval(params: IsolatedEvalParams): Promise<EvalR
       }
     }
 
+    if (!error && execResult.canceled) {
+      error = "Evaluation canceled.";
+    }
+
     if (!error && execResult.timedOut) {
       error = `Evaluation timed out after ${timeoutMs}ms.`;
     }
 
+    const effectiveExitCode =
+      execResult.timedOut || execResult.canceled ? -1 : execResult.exitCode;
     let score: number;
-    if (execResult.exitCode !== 0) {
+    if (effectiveExitCode !== 0) {
       score = Number.NaN;
       if (!error) {
-        error = `Evaluation command exited with non-zero status ${execResult.exitCode}.`;
+        error = `Evaluation command exited with non-zero status ${effectiveExitCode}.`;
       }
     } else {
       const parsedScore = parseScore(execResult.stdout);
@@ -582,7 +827,7 @@ export async function runIsolatedEval(params: IsolatedEvalParams): Promise<EvalR
       rawOutput: execResult.stdout,
       stderr: execResult.stderr,
       durationMs: Date.now() - startedAt,
-      exitCode: execResult.exitCode,
+      exitCode: effectiveExitCode,
       tampered,
       ...(error !== undefined ? { error } : {}),
     };

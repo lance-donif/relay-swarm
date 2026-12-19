@@ -500,6 +500,7 @@ export class RelaySwarmScheduler {
             workspaceDir,
             artifactPaths: this.config.artifactPaths,
             timeoutMs: this.config.legTimeoutMs,
+            signal: controller.signal,
           });
         } catch (err) {
           evalResult = {

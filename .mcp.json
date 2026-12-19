@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "relay_swarm": {
+      "command": "bun",
+      "args": [
+        "run",
+        "./scripts/codex-mcp.mjs"
+      ],
+      "cwd": ".",
+      "env_vars": [
+        "RELAY_SWARM_DATA_DIR",
+        "PLUGIN_DATA"
+      ]
+    }
+  }
+}
