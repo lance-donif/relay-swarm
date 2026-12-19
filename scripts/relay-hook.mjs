@@ -179,6 +179,16 @@ function matchesGenericRelaySnapshotPattern(targetPath) {
     (segment) => segment === '.relay-swarm' || segment === 'relay-swarm' || segment === 'relay_swarm',
   );
   if (hasRelayRoot && segments.includes('snapshots')) return true;
+  for (let i = 0; i + 1 < segments.length; i++) {
+    if (
+      segments[i] === 'store' &&
+      (segments[i + 1] === 'snapshots' ||
+        segments[i + 1] === 'pool.json' ||
+        segments[i + 1] === 'pool.json.bak')
+    ) {
+      if (hasRelayRoot) return true;
+    }
+  }
   return false;
 }
 
@@ -419,6 +429,18 @@ function collectPowerShellPathTargets(command, args) {
   return positionals;
 }
 
+function isRelativeProtectedStoreTarget(candidate) {
+  const normalized = candidate
+    .trim()
+    .replace(/^['"`]|['"`]$/g, '')
+    .replaceAll('\\', '/')
+    .toLowerCase();
+  return (
+    /^(?:\.\/)?(?:store\/)?pool\.json(?:\.bak)?$/.test(normalized) ||
+    /^(?:\.\/)?store\/snapshots(?:\/|$)/.test(normalized)
+  );
+}
+
 function rawFallbackWritesProtected(rawCommand, state) {
   if (!WRITE_API_PATTERN.test(rawCommand)) return false;
   const candidates = [];
@@ -444,7 +466,9 @@ function rawFallbackWritesProtected(rawCommand, state) {
     }
   }
   for (const candidate of candidates) {
-    if (isCandidateProtected(candidate, state)) return true;
+    if (isRelativeProtectedStoreTarget(candidate) || isCandidateProtected(candidate, state)) {
+      return true;
+    }
   }
   return false;
 }

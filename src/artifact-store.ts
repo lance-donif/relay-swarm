@@ -29,6 +29,9 @@ const FORBIDDEN_PATH_SEGMENTS = new Set([
   '.cache',
   '.venv',
   'venv',
+  '.nanoclimb',
+  '.claude',
+  '.nanocode',
 ]);
 
 interface PoolIndex {

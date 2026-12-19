@@ -130,13 +130,23 @@ export class HeuristicStallJudge implements JudgeBackend {
     const prior = observations.slice(0, Math.max(0, observations.length - windowSize));
 
     const bestRecent = bestScoreIn(recent, direction);
-    const firstRecent = recent[0];
-    const referenceScore =
-      prior.length > 0
-        ? bestScoreIn(prior, direction)
-        : firstRecent !== undefined && Number.isFinite(firstRecent.score)
-          ? firstRecent.score
-          : null;
+    const priorBest = prior.length > 0 ? bestScoreIn(prior, direction) : null;
+
+    let referenceScore: number | null;
+    if (priorBest !== null) {
+      referenceScore = priorBest;
+    } else {
+      const finiteRecent = recent.filter((obs) => Number.isFinite(obs.score));
+      if (finiteRecent.length < 2) {
+        return {
+          verdict: "continue",
+          reason: `Insufficient finite scores (${finiteRecent.length}/2) in recent window to evaluate plateau.`,
+          confidence: 1.0,
+          shouldWipe: false,
+        };
+      }
+      referenceScore = finiteRecent[0]!.score;
+    }
 
     const recentImprovement =
       bestRecent !== null && referenceScore !== null

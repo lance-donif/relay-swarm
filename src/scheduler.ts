@@ -415,6 +415,17 @@ export class RelaySwarmScheduler {
         };
         recordedObservations.push(fullObs);
 
+        if (!this.config.judge.enabled) {
+          const disabledDecision: JudgeDecision = {
+            verdict: 'continue',
+            reason: 'Judge disabled by configuration.',
+            confidence: 0,
+            shouldWipe: false,
+          };
+          lastJudgeDecision = disabledDecision;
+          return disabledDecision;
+        }
+
         const decision = await this.judge.evaluate(
           recordedObservations,
           this.config.judge,

@@ -247,9 +247,6 @@ function makeWritableRecursive(targetDir: string): void {
 function hashHarnessSnapshot(evalDir: string, entries: HarnessEntry[]): string {
   const relPaths = entries.map((e) => e.relPath);
   const baseHash = hashDirectory(evalDir, relPaths);
-  // Also guard against unexpected new files injected into harness directories?
-  // Note: the eval runner itself may create outputs in evalDir root, so we check
-  // the exact manifest of harness files and directories.
   const hash = crypto.createHash("sha256");
   hash.update(baseHash);
   hash.update("\0");
@@ -262,6 +259,10 @@ function hashHarnessSnapshot(evalDir: string, entries: HarnessEntry[]): string {
     const stat = fs.lstatSync(fullPath);
     if (stat.isSymbolicLink() || stat.isDirectory() !== entry.isDir) {
       hash.update(`TYPE_CHANGED:${entry.relPath}\0`);
+      continue;
+    }
+    if (entry.isDir) {
+      hash.update(`TREE:${entry.relPath}:${hashDirectory(fullPath)}\0`);
     }
   }
   return hash.digest("hex");
@@ -271,9 +272,8 @@ function hashHarnessSnapshot(evalDir: string, entries: HarnessEntry[]): string {
  * Robustly parse a numeric score from evaluator output.
  * Priority:
  *  1. JSON object with numeric `score` field (whole stdout or last matching JSON line)
- *  2. Last `SCORE=N` token
- *  3. Last `score: N` token (case-insensitive)
- *  4. Final standalone numeric line
+ *  2. Latest token by position among `SCORE=N` / `NANOCLIMB_SCORE=N` and `score: N` / `NANOCLIMB_SCORE: N`
+ *  3. Final standalone numeric line
  */
 export function parseScore(rawOutput: string): number | null {
   const trimmed = rawOutput.trim();
@@ -312,12 +312,12 @@ export function parseScore(rawOutput: string): number | null {
     }
   }
 
-  // 2 & 3. Match SCORE=N and score: N (case-insensitive) by last occurrence position in stdout.
+  // 2. Match (NANOCLIMB_)SCORE=N and (nanoclimb_)score: N (case-insensitive) by last occurrence position in stdout.
   let bestMatchIndex = -1;
   let bestMatchValue: number | null = null;
   let bestMatchIsEquals = false;
 
-  for (const match of trimmed.matchAll(/\bSCORE\s*=\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g)) {
+  for (const match of trimmed.matchAll(/\b(?:NANOCLIMB_)?SCORE\s*=\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g)) {
     const rawNum = match[1];
     const index = match.index;
     if (rawNum === undefined || index === undefined) continue;
@@ -330,7 +330,7 @@ export function parseScore(rawOutput: string): number | null {
     }
   }
 
-  for (const match of trimmed.matchAll(/\bscore\s*:\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/gi)) {
+  for (const match of trimmed.matchAll(/\b(?:nanoclimb_)?score\s*:\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/gi)) {
     const rawNum = match[1];
     const index = match.index;
     if (rawNum === undefined || index === undefined) continue;
@@ -347,7 +347,7 @@ export function parseScore(rawOutput: string): number | null {
     return bestMatchValue;
   }
 
-  // 4. Final standalone numeric line.
+  // 3. Final standalone numeric line.
   const lastLine = lines[lines.length - 1];
   if (lastLine !== undefined && /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(lastLine)) {
     const value = Number(lastLine);
@@ -665,10 +665,6 @@ export async function runIsolatedEval(params: IsolatedEvalParams): Promise<EvalR
       }
       harnessBeforeHash = hashHarnessSnapshot(evalDir, harnessEntries);
     }
-
-    // Record SHA-256 of the entire isolated eval directory prior to execution.
-    const preEvalDirHash = hashDirectory(evalDir);
-    void preEvalDirHash;
 
     // 3. Execute evalCommand in the isolated directory with a hard timeout.
     const execEnv: NodeJS.ProcessEnv = { ...process.env, ...env };

@@ -71,7 +71,12 @@ function matchesGenericRelaySnapshotPattern(targetPath) {
   );
   if (hasRelayRoot && segments.includes('snapshots')) return true;
   for (let i = 0; i + 1 < segments.length; i++) {
-    if (segments[i] === 'store' && segments[i + 1] === 'snapshots') {
+    if (
+      segments[i] === 'store' &&
+      (segments[i + 1] === 'snapshots' ||
+        segments[i + 1] === 'pool.json' ||
+        segments[i + 1] === 'pool.json.bak')
+    ) {
       if (hasRelayRoot) return true;
     }
   }
@@ -334,13 +339,25 @@ function collectPowerShellPathTargets(command, args) {
   return positionals;
 }
 
+function isRelativeProtectedStoreTarget(candidate) {
+  const normalized = candidate
+    .trim()
+    .replace(/^['"`]|['"`]$/g, '')
+    .replaceAll('\\', '/')
+    .toLowerCase();
+  return (
+    /^(?:\.\/)?(?:store\/)?pool\.json(?:\.bak)?$/.test(normalized) ||
+    /^(?:\.\/)?store\/snapshots(?:\/|$)/.test(normalized)
+  );
+}
+
 function rawFallbackWritesProtected(rawCommand, state) {
   if (!WRITE_API_PATTERN.test(rawCommand)) return false;
   const candidates = [];
   // Quoted literals are checked first so paths containing spaces survive intact.
   for (const match of rawCommand.matchAll(/['"`]([^'"`]+)['"`]/g)) {
     const value = match[1];
-    if (value && (/[\\/]/.test(value) || /^file:/i.test(value) || /\.relay-swarm|relay[-_]swarm|snapshots/i.test(value))) {
+    if (value && (/[\\/]/.test(value) || /^file:/i.test(value) || /\.relay-swarm|relay[-_]swarm|snapshots|pool\.json/i.test(value))) {
       candidates.push(value);
     }
   }
@@ -349,6 +366,7 @@ function rawFallbackWritesProtected(rawCommand, state) {
     /[A-Za-z]:[\\/][^\s'"`;),]+/g,
     /(?:\.{0,2}[\\/])?[^\s'"`;()]*(?:\.relay-swarm|relay[-_]swarm)[\\/][^\s'"`;()]*/gi,
     /(?:\.{0,2}[\\/])?[^\s'"`;()]*snapshots[\\/][^\s'"`;()]*/gi,
+    /(?:\.{0,2}[\\/])?[^\s'"`;()]*pool\.json(?:\.bak)?/gi,
   ];
   for (const pattern of patterns) {
     for (const match of rawCommand.matchAll(pattern)) {
@@ -356,7 +374,9 @@ function rawFallbackWritesProtected(rawCommand, state) {
     }
   }
   for (const candidate of candidates) {
-    if (pushIfProtected(candidate, state, [])) return true;
+    if (isRelativeProtectedStoreTarget(candidate) || pushIfProtected(candidate, state, [])) {
+      return true;
+    }
   }
   return false;
 }

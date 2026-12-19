@@ -141,7 +141,7 @@ function computeMedian(values: number[]): number {
 
 function computeScalingMetrics(
   entries: LegLogEntry[],
-  direction: OptimizationDirection,
+  direction: OptimizationDirection = "min",
 ): { metrics: ScalingMetrics; totalDurationMs: number } {
   let improvedLegs = 0;
   let wipedLegs = 0;
@@ -153,8 +153,13 @@ function computeScalingMetrics(
   let baselineScore: number | null = null;
 
   const firstEntry = entries[0];
+  const isColdStartSyntheticZero =
+    firstEntry !== undefined &&
+    firstEntry.parentArtifactId === null &&
+    firstEntry.target?.baselineScore === 0;
   if (
     firstEntry !== undefined &&
+    !isColdStartSyntheticZero &&
     typeof firstEntry.target?.baselineScore === "number" &&
     Number.isFinite(firstEntry.target.baselineScore)
   ) {
@@ -283,7 +288,7 @@ export class RelayLogger {
     });
   }
 
-  getSummary(direction: OptimizationDirection = "max"): RelayLogSummary {
+  getSummary(direction: OptimizationDirection = "min"): RelayLogSummary {
     const entries = this.readAll();
     let improvedLegs = 0;
     let wipedLegs = 0;
@@ -319,11 +324,11 @@ export class RelayLogger {
     };
   }
 
-  getScalingMetrics(direction: OptimizationDirection = "max"): ScalingMetrics {
+  getScalingMetrics(direction: OptimizationDirection = "min"): ScalingMetrics {
     return computeScalingMetrics(this.readAll(), direction).metrics;
   }
 
-  generateMarkdownReport(direction: OptimizationDirection = "max"): string {
+  generateMarkdownReport(direction: OptimizationDirection = "min"): string {
     const entries = this.readAll();
     const { metrics, totalDurationMs } = computeScalingMetrics(entries, direction);
 
@@ -384,7 +389,7 @@ export class RelayLogger {
     return `${lines.join("\n")}\n`;
   }
 
-  writeMarkdownReport(direction: OptimizationDirection = "max", reportPath?: string): string {
+  writeMarkdownReport(direction: OptimizationDirection = "min", reportPath?: string): string {
     const targetPath = reportPath ?? path.join(path.dirname(this.logFilePath), "run-report.md");
     const dir = path.dirname(targetPath);
     fs.mkdirSync(dir, { recursive: true });
