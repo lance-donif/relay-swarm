@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none" role="img" aria-label="Relay Swarm logo">
+  <!-- Outer relay track (~10% transparent padding: artwork inside 14..114) -->
+  <circle cx="64" cy="64" r="46" stroke="#64748B" stroke-opacity="0.35" stroke-width="4" stroke-dasharray="10 8" stroke-linecap="round"/>
+
+  <!-- Parallel relay leg paths converging onto center clean artifact -->
+  <path d="M24 38 C36 38, 44 46, 52 56" stroke="#0EA5E9" stroke-width="5.5" stroke-linecap="round"/>
+  <path d="M24 90 C36 90, 44 82, 52 72" stroke="#6366F1" stroke-width="5.5" stroke-linecap="round"/>
+  <path d="M64 16 C64 30, 64 40, 64 48" stroke="#14B8A6" stroke-width="5.5" stroke-linecap="round"/>
+
+  <!-- Outgoing promoted relay handoff -->
+  <path d="M78 64 L106 64" stroke="#F59E0B" stroke-width="5.5" stroke-linecap="round"/>
+  <path d="M97 54 L108 64 L97 74" stroke="#F59E0B" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Worker leg start nodes -->
+  <circle cx="22" cy="38" r="7" fill="#0EA5E9"/>
+  <circle cx="22" cy="90" r="7" fill="#6366F1"/>
+  <circle cx="64" cy="18" r="7" fill="#14B8A6"/>
+
+  <!-- Central clean artifact hexagon -->
+  <polygon points="64,46 80,55 80,73 64,82 48,73 48,55" fill="#1E293B" fill-opacity="0.88" stroke="#38BDF8" stroke-width="3.5" stroke-linejoin="round"/>
+  <circle cx="64" cy="64" r="6" fill="#F8FAFC"/>
+</svg>

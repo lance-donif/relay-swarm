@@ -1,0 +1,208 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+import type { LegLogEntry, OptimizationDirection } from "./types.ts";
+
+function splitLines(text: string): string[] {
+  if (text.length === 0) return [];
+  return text.split(/\r?\n/);
+}
+
+/**
+ * Compute added and removed line counts between two file versions using a line-frequency diff.
+ */
+function lineDelta(prevContent: string, nextContent: string): { added: number; removed: number } {
+  const prevLines = splitLines(prevContent);
+  const nextLines = splitLines(nextContent);
+
+  const counts = new Map<string, number>();
+  for (const line of prevLines) {
+    counts.set(line, (counts.get(line) ?? 0) + 1);
+  }
+
+  let added = 0;
+  for (const line of nextLines) {
+    const remaining = counts.get(line) ?? 0;
+    if (remaining > 0) {
+      counts.set(line, remaining - 1);
+    } else {
+      added += 1;
+    }
+  }
+
+  let removed = 0;
+  for (const remaining of counts.values()) {
+    removed += remaining;
+  }
+
+  return { added, removed };
+}
+
+function formatFileList(files: string[], maxShown = 5): string {
+  if (files.length <= maxShown) return files.join(", ");
+  return `${files.slice(0, maxShown).join(", ")}, +${files.length - maxShown} more`;
+}
+
+/**
+ * Compute a concise diff summary reporting added, modified, and removed files plus line delta.
+ */
+export function computeSimpleDiffSummary(
+  prevFiles: Record<string, string>,
+  nextFiles: Record<string, string>,
+): string {
+  const allKeys = [...new Set([...Object.keys(prevFiles), ...Object.keys(nextFiles)])].sort((a, b) =>
+    a.localeCompare(b),
+  );
+
+  const addedFiles: string[] = [];
+  const modifiedFiles: string[] = [];
+  const removedFiles: string[] = [];
+  let totalAdded = 0;
+  let totalRemoved = 0;
+
+  for (const file of allKeys) {
+    const prevContent = Object.prototype.hasOwnProperty.call(prevFiles, file)
+      ? prevFiles[file]
+      : undefined;
+    const nextContent = Object.prototype.hasOwnProperty.call(nextFiles, file)
+      ? nextFiles[file]
+      : undefined;
+
+    if (prevContent === undefined && nextContent !== undefined) {
+      addedFiles.push(file);
+      totalAdded += splitLines(nextContent).length;
+    } else if (prevContent !== undefined && nextContent === undefined) {
+      removedFiles.push(file);
+      totalRemoved += splitLines(prevContent).length;
+    } else if (prevContent !== undefined && nextContent !== undefined && prevContent !== nextContent) {
+      modifiedFiles.push(file);
+      const delta = lineDelta(prevContent, nextContent);
+      totalAdded += delta.added;
+      totalRemoved += delta.removed;
+    }
+  }
+
+  if (addedFiles.length === 0 && modifiedFiles.length === 0 && removedFiles.length === 0) {
+    return "no changes";
+  }
+
+  const parts: string[] = [];
+  if (addedFiles.length > 0) parts.push(`added: [${formatFileList(addedFiles)}]`);
+  if (modifiedFiles.length > 0) parts.push(`modified: [${formatFileList(modifiedFiles)}]`);
+  if (removedFiles.length > 0) parts.push(`removed: [${formatFileList(removedFiles)}]`);
+
+  const net = totalAdded - totalRemoved;
+  const netStr = net >= 0 ? `+${net}` : `${net}`;
+  return `${parts.join(", ")} (+${totalAdded}/-${totalRemoved} lines, net ${netStr})`;
+}
+
+export interface ScoreTrajectoryPoint {
+  legIndex: number;
+  workerId: number;
+  score: number | null;
+  costUsd: number;
+  cumulativeCostUsd: number;
+}
+
+export interface RelayLogSummary {
+  totalLegs: number;
+  improvedLegs: number;
+  wipedLegs: number;
+  totalCostUsd: number;
+  totalDurationMs: number;
+  bestScore: number | null;
+}
+
+/**
+ * Append-only JSONL audit logger storing leg records at <dataDir>/logs/legs.jsonl.
+ */
+export class RelayLogger {
+  private readonly logFilePath: string;
+
+  constructor(dataDir: string) {
+    this.logFilePath = path.join(dataDir, "logs", "legs.jsonl");
+  }
+
+  getLogPath(): string {
+    return this.logFilePath;
+  }
+
+  append(entry: LegLogEntry): void {
+    const dir = path.dirname(this.logFilePath);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.appendFileSync(this.logFilePath, `${JSON.stringify(entry)}\n`, "utf8");
+  }
+
+  readAll(): LegLogEntry[] {
+    if (!fs.existsSync(this.logFilePath)) return [];
+    const content = fs.readFileSync(this.logFilePath, "utf8");
+    if (content.trim().length === 0) return [];
+
+    const entries: LegLogEntry[] = [];
+    for (const line of content.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (trimmed.length === 0) continue;
+      entries.push(JSON.parse(trimmed) as LegLogEntry);
+    }
+    return entries;
+  }
+
+  getScoreTrajectory(): ScoreTrajectoryPoint[] {
+    const entries = this.readAll();
+    let cumulativeCostUsd = 0;
+
+    return entries.map((entry) => {
+      const costUsd = typeof entry.costUsd === "number" && Number.isFinite(entry.costUsd)
+        ? entry.costUsd
+        : 0;
+      cumulativeCostUsd += costUsd;
+      const score =
+        typeof entry.finalScore === "number" && Number.isFinite(entry.finalScore)
+          ? entry.finalScore
+          : null;
+
+      return {
+        legIndex: entry.legIndex,
+        workerId: entry.workerId,
+        score,
+        costUsd,
+        cumulativeCostUsd,
+      };
+    });
+  }
+
+  getSummary(direction: OptimizationDirection = "max"): RelayLogSummary {
+    const entries = this.readAll();
+    let improvedLegs = 0;
+    let wipedLegs = 0;
+    let totalCostUsd = 0;
+    let totalDurationMs = 0;
+    let bestScore: number | null = null;
+
+    for (const entry of entries) {
+      if (entry.improved) improvedLegs += 1;
+      if (entry.wiped) wipedLegs += 1;
+      if (typeof entry.costUsd === "number" && Number.isFinite(entry.costUsd)) {
+        totalCostUsd += entry.costUsd;
+      }
+      if (typeof entry.durationMs === "number" && Number.isFinite(entry.durationMs)) {
+        totalDurationMs += entry.durationMs;
+      }
+      if (typeof entry.finalScore === "number" && Number.isFinite(entry.finalScore)) {
+        if (bestScore === null) {
+          bestScore = entry.finalScore;
+        } else if (direction === "min" ? entry.finalScore < bestScore : entry.finalScore > bestScore) {
+          bestScore = entry.finalScore;
+        }
+      }
+    }
+
+    return {
+      totalLegs: entries.length,
+      improvedLegs,
+      wipedLegs,
+      totalCostUsd,
+      totalDurationMs,
+      bestScore,
+    };
+  }
+}

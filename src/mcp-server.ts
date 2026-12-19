@@ -1,0 +1,787 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import * as os from 'node:os';
+import * as readline from 'node:readline';
+import * as crypto from 'node:crypto';
+
+import type {
+  JudgeDecision,
+  JudgeObservation,
+  LegLogEntry,
+  RelaySwarmConfig,
+  TargetAssignment,
+} from './types.ts';
+import { isBetterScore } from './types.ts';
+import { DEFAULT_CONFIG, loadConfig, saveConfig, validateConfig } from './config.ts';
+import { ArtifactStore } from './artifact-store.ts';
+import { generateTarget } from './target-generator.ts';
+import { runIsolatedEval } from './evaluator.ts';
+import { HeuristicStallJudge } from './judge.ts';
+import { RelayLogger, computeSimpleDiffSummary } from './logger.ts';
+
+interface JsonRpcRequest {
+  jsonrpc: '2.0';
+  id?: string | number | null;
+  method: string;
+  params?: Record<string, unknown>;
+}
+
+interface JsonRpcResponse {
+  jsonrpc: '2.0';
+  id: string | number | null;
+  result?: unknown;
+  error?: {
+    code: number;
+    message: string;
+    data?: unknown;
+  };
+}
+
+interface ActiveLegRecord {
+  legId: string;
+  workerId: number;
+  legIndex: number;
+  workspaceDir: string;
+  parentArtifactId: string | null;
+  baselineScore: number | null;
+  baselineFiles: Record<string, string>;
+  backtracked: boolean;
+  target: TargetAssignment;
+  startedAt: string;
+  startMs: number;
+}
+
+function readArtifactFiles(rootDir: string, artifactPaths: string[]): Record<string, string> {
+  const files: Record<string, string> = {};
+  const resolvedRoot = path.resolve(rootDir);
+
+  const collectDir = (absDir: string, relDir: string): void => {
+    let entries: string[];
+    try {
+      entries = fs.readdirSync(absDir);
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const childAbs = path.join(absDir, entry);
+      const childRel = path.posix.join(relDir, entry);
+      let stat: fs.Stats;
+      try {
+        stat = fs.lstatSync(childAbs);
+      } catch {
+        continue;
+      }
+      if (stat.isDirectory()) {
+        collectDir(childAbs, childRel);
+      } else if (stat.isFile()) {
+        try {
+          files[childRel] = fs.readFileSync(childAbs, 'utf8');
+        } catch {
+          // Ignore unreadable files
+        }
+      }
+    }
+  };
+
+  for (const rawPath of artifactPaths) {
+    const normalized = path.posix.normalize(rawPath.replace(/\\/g, '/'));
+    const absPath = path.resolve(resolvedRoot, normalized);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(absPath);
+    } catch {
+      continue;
+    }
+    if (stat.isFile()) {
+      try {
+        files[normalized] = fs.readFileSync(absPath, 'utf8');
+      } catch {
+        // Ignore unreadable files
+      }
+    } else if (stat.isDirectory()) {
+      collectDir(absPath, normalized);
+    }
+  }
+
+  return files;
+}
+
+const DEFAULT_DATA_DIR = process.env.RELAY_SWARM_DATA_DIR
+  ? path.resolve(process.env.RELAY_SWARM_DATA_DIR)
+  : path.join(os.homedir(), '.relay-swarm');
+
+function logError(message: string): void {
+  process.stderr.write(`[relay-swarm-mcp] ${message}\n`);
+}
+
+function writeResponse(response: JsonRpcResponse): void {
+  process.stdout.write(`${JSON.stringify(response)}\n`);
+}
+
+function safeWipeDir(dirPath: string): void {
+  try {
+    fs.rmSync(dirPath, { recursive: true, force: true });
+  } catch (err) {
+    logError(`Failed to wipe workspace ${dirPath}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+class RelayMcpServerState {
+  private dataDir: string;
+  private config: RelaySwarmConfig;
+  private store: ArtifactStore;
+  private logger: RelayLogger;
+  private judge = new HeuristicStallJudge();
+  private totalLegs = 0;
+  private legCounter = 0;
+  private spentBudgetUsd = 0;
+  private activeLegs = new Map<string, ActiveLegRecord>();
+
+  constructor(initialDataDir?: string) {
+    this.dataDir = initialDataDir ? path.resolve(initialDataDir) : DEFAULT_DATA_DIR;
+    fs.mkdirSync(this.dataDir, { recursive: true });
+    this.config = this.safeLoadConfig(this.dataDir);
+    this.store = new ArtifactStore(
+      path.join(this.dataDir, 'store'),
+      this.config.direction,
+      this.config.topK,
+      this.config.seed,
+    );
+    this.logger = new RelayLogger(this.dataDir);
+  }
+
+  private safeLoadConfig(dir: string): RelaySwarmConfig {
+    const configPath = path.join(dir, 'config.json');
+    if (fs.existsSync(configPath)) {
+      try {
+        return loadConfig({ dataDir: dir }, configPath);
+      } catch (err) {
+        logError(`Falling back to DEFAULT_CONFIG: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    return {
+      ...DEFAULT_CONFIG,
+      dataDir: dir,
+      artifactPaths: [...DEFAULT_CONFIG.artifactPaths],
+      judge: { ...DEFAULT_CONFIG.judge },
+    };
+  }
+
+  private rebindDataDir(newDir: string): void {
+    this.dataDir = path.resolve(newDir);
+    fs.mkdirSync(this.dataDir, { recursive: true });
+    this.store = new ArtifactStore(
+      path.join(this.dataDir, 'store'),
+      this.config.direction,
+      this.config.topK,
+      this.config.seed,
+    );
+    this.logger = new RelayLogger(this.dataDir);
+  }
+
+  private getStopFlagPath(): string {
+    return path.join(this.dataDir, 'stop.flag');
+  }
+
+  private isStopRequested(): boolean {
+    return fs.existsSync(this.getStopFlagPath());
+  }
+
+  private clearStopFlag(): void {
+    try {
+      fs.rmSync(this.getStopFlagPath(), { force: true });
+    } catch (err) {
+      logError(`Failed to clear stop.flag: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  public async handleInit(args: Record<string, unknown>): Promise<unknown> {
+    const targetDataDir = typeof args.dataDir === 'string' && args.dataDir.trim()
+      ? path.resolve(args.dataDir)
+      : this.dataDir;
+
+    const configPatch = (args.config && typeof args.config === 'object')
+      ? (args.config as Partial<RelaySwarmConfig>)
+      : (args as Partial<RelaySwarmConfig>);
+
+    const merged: RelaySwarmConfig = {
+      ...DEFAULT_CONFIG,
+      ...this.config,
+      ...configPatch,
+      artifactPaths: configPatch.artifactPaths
+        ? [...configPatch.artifactPaths]
+        : [...this.config.artifactPaths],
+      judge: {
+        ...DEFAULT_CONFIG.judge,
+        ...this.config.judge,
+        ...(configPatch.judge ?? {}),
+      },
+      dataDir: targetDataDir,
+      allow_peer_chat:
+        typeof configPatch.allow_peer_chat === 'boolean'
+          ? configPatch.allow_peer_chat
+          : false,
+    };
+    validateConfig(merged);
+    this.config = merged;
+
+    this.rebindDataDir(targetDataDir);
+    this.clearStopFlag();
+    const configPath = path.join(this.dataDir, 'config.json');
+    saveConfig(this.config, configPath);
+
+    let seededArtifact: unknown = null;
+    if (typeof args.seedDir === 'string' && args.seedDir.trim()) {
+      const seedDir = path.resolve(args.seedDir);
+      const initialScore = typeof args.initialScore === 'number' ? args.initialScore : 0;
+      const archTag = typeof args.architectureTag === 'string' ? args.architectureTag : 'seed';
+      seededArtifact = this.store.publish({
+        legId: 'seed-0',
+        workerId: 0,
+        parentArtifactId: null,
+        score: initialScore,
+        sourceDir: seedDir,
+        artifactPaths: this.config.artifactPaths,
+        architectureTag: archTag,
+      });
+    }
+
+    return {
+      initialized: true,
+      dataDir: this.dataDir,
+      configPath,
+      config: this.config,
+      seededArtifact,
+    };
+  }
+
+  public handleConfigure(args: Record<string, unknown>): unknown {
+    if (Object.keys(args).length === 0) {
+      return { config: this.config };
+    }
+
+    const patch = args as Partial<RelaySwarmConfig>;
+    const merged: RelaySwarmConfig = {
+      ...this.config,
+      ...patch,
+      artifactPaths: patch.artifactPaths ? [...patch.artifactPaths] : [...this.config.artifactPaths],
+      judge: {
+        ...this.config.judge,
+        ...(patch.judge ?? {}),
+      },
+      dataDir: this.dataDir,
+    };
+    validateConfig(merged);
+    this.config = merged;
+
+    const configPath = path.join(this.dataDir, 'config.json');
+    saveConfig(this.config, configPath);
+
+    return { updated: true, config: this.config };
+  }
+
+  public handleStop(args: Record<string, unknown>): unknown {
+    const reason = typeof args.reason === 'string' && args.reason.trim()
+      ? args.reason.trim()
+      : 'stop_requested';
+    const stopFlagPath = this.getStopFlagPath();
+    const payload = {
+      stoppedAt: new Date().toISOString(),
+      reason,
+      activeLegsCount: this.activeLegs.size,
+    };
+    fs.mkdirSync(this.dataDir, { recursive: true });
+    fs.writeFileSync(stopFlagPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+
+    return {
+      stopped: true,
+      dataDir: this.dataDir,
+      stopFlagPath,
+      reason,
+      activeLegsCount: this.activeLegs.size,
+    };
+  }
+
+  public handleStatus(): unknown {
+    const best = this.store.getBest();
+    const topK = this.store.getTopK(this.config.topK);
+    const remainingBudgetUsd = Math.max(0, this.config.globalBudgetUsd - this.spentBudgetUsd);
+
+    return {
+      dataDir: this.dataDir,
+      bestArtifact: best,
+      bestScore: best ? best.score : null,
+      topKCount: topK.length,
+      totalLegs: this.totalLegs,
+      maxTotalLegs: this.config.maxTotalLegs,
+      spentBudgetUsd: this.spentBudgetUsd,
+      remainingBudgetUsd,
+      activeLegsCount: this.activeLegs.size,
+      stopRequested: this.isStopRequested(),
+      allow_peer_chat: this.config.allow_peer_chat,
+      direction: this.config.direction,
+      concurrency: this.config.concurrency,
+    };
+  }
+
+  public handleGetLogs(args: Record<string, unknown>): unknown {
+    const limit = typeof args.limit === 'number' && args.limit > 0 ? Math.floor(args.limit) : undefined;
+    const entries = this.logger.readAll();
+    const sliced = limit ? entries.slice(-limit) : entries;
+    const trajectory = this.logger.getScoreTrajectory();
+    const summary = this.logger.getSummary(this.config.direction);
+
+    return { summary, trajectory, entries: sliced };
+  }
+
+  public async handleNextLegSpec(args: Record<string, unknown>): Promise<unknown> {
+    if (this.isStopRequested()) {
+      throw new Error('Stop requested: stop.flag is present. Call relay_init to clear and start a new run.');
+    }
+    if (this.totalLegs >= this.config.maxTotalLegs) {
+      throw new Error(`Max total legs reached (${this.config.maxTotalLegs})`);
+    }
+    const remainingBudgetUsd = this.config.globalBudgetUsd - this.spentBudgetUsd;
+    if (remainingBudgetUsd <= 0) {
+      throw new Error(`Global budget exhausted ($${this.config.globalBudgetUsd})`);
+    }
+
+    const workerId = typeof args.workerId === 'number' ? Math.floor(args.workerId) : 0;
+    const legIndex = this.legCounter++;
+    this.totalLegs++;
+    const legId = `leg-${legIndex}-w${workerId}-${crypto.randomUUID().slice(0, 8)}`;
+
+    const workspacesRoot = path.join(this.dataDir, 'workspaces');
+    fs.mkdirSync(workspacesRoot, { recursive: true });
+    const workspaceDir = path.join(workspacesRoot, legId);
+    safeWipeDir(workspaceDir);
+    fs.mkdirSync(workspaceDir, { recursive: true });
+
+    const bestBefore = this.store.getBest();
+    const sampledResult = this.store.sampleForNextLeg(this.config.backtrackProb);
+    const sampled = sampledResult.snapshot ?? bestBefore;
+    this.store.materializeCleanWorkspace(sampled, workspaceDir);
+    const baselineFiles = readArtifactFiles(workspaceDir, this.config.artifactPaths);
+
+    const baselineScore = sampled ? sampled.score : null;
+    const targetBaseline = baselineScore !== null && Number.isFinite(baselineScore) ? baselineScore : 0;
+    const target: TargetAssignment = generateTarget({
+      baselineScore: targetBaseline,
+      direction: this.config.direction,
+      workerId,
+      legIndex,
+      totalWorkers: Math.max(1, this.config.concurrency),
+      theoreticalOptimum: this.config.theoreticalOptimum,
+      baseAggressiveness: this.config.targetAggressiveness,
+    });
+
+    const record: ActiveLegRecord = {
+      legId,
+      workerId,
+      legIndex,
+      workspaceDir,
+      parentArtifactId: sampled?.id ?? null,
+      baselineScore,
+      baselineFiles,
+      backtracked: sampledResult.backtracked,
+      target,
+      startedAt: new Date().toISOString(),
+      startMs: Date.now(),
+    };
+    this.activeLegs.set(legId, record);
+
+    return {
+      legId,
+      workerId,
+      legIndex,
+      workspaceDir,
+      parentArtifactId: record.parentArtifactId,
+      baselineScore,
+      target,
+      budgetUsd: Math.min(this.config.legBudgetUsd, remainingBudgetUsd),
+      timeoutMs: this.config.legTimeoutMs,
+      peerMessages: [], // strict isolation by default
+    };
+  }
+
+  public async handleCommitLeg(args: Record<string, unknown>): Promise<unknown> {
+    const legId = typeof args.legId === 'string' ? args.legId : '';
+    const record = this.activeLegs.get(legId);
+    const workspaceDir = typeof args.workspaceDir === 'string' && args.workspaceDir.trim()
+      ? path.resolve(args.workspaceDir)
+      : record?.workspaceDir;
+
+    if (!workspaceDir) {
+      throw new Error(`Unknown legId "${legId}" and no workspaceDir provided`);
+    }
+
+    const costUsd = typeof args.costUsd === 'number' && Number.isFinite(args.costUsd) && args.costUsd > 0
+      ? args.costUsd
+      : 0;
+    const architectureTag = typeof args.architectureTag === 'string' ? args.architectureTag : undefined;
+    const observations = Array.isArray(args.observations)
+      ? (args.observations as JudgeObservation[])
+      : [];
+
+    let wiped = false;
+    let judgeDecision: JudgeDecision | null = null;
+
+    try {
+      const baselineFiles = record
+        ? record.baselineFiles
+        : (() => {
+            const best = this.store.getBest();
+            return best ? readArtifactFiles(best.snapshotDir, best.artifactPaths) : {};
+          })();
+      const candidateFiles = readArtifactFiles(workspaceDir, this.config.artifactPaths);
+      const diffSummary = computeSimpleDiffSummary(baselineFiles, candidateFiles);
+
+      if (observations.length > 0 && record) {
+        judgeDecision = await this.judge.evaluate(
+          observations,
+          this.config.judge,
+          this.config.direction,
+        );
+        if (judgeDecision.shouldWipe) {
+          wiped = true;
+        }
+      }
+
+      const evalResult = await runIsolatedEval({
+        evalCommand: this.config.evalCommand,
+        workspaceDir,
+        artifactPaths: this.config.artifactPaths,
+        timeoutMs: this.config.legTimeoutMs,
+      });
+
+      this.spentBudgetUsd += costUsd;
+      const tampered = evalResult.tampered;
+      const currentBest = this.store.getBest();
+      const evalValid = !tampered && Number.isFinite(evalResult.score);
+
+      let publishedArtifact = null;
+      const improved =
+        evalValid &&
+        (currentBest === null || isBetterScore(evalResult.score, currentBest.score, this.config.direction));
+
+      if (improved) {
+        publishedArtifact = this.store.publish({
+          legId: legId || 'external',
+          workerId: record?.workerId ?? 0,
+          parentArtifactId: record?.parentArtifactId ?? null,
+          score: evalResult.score,
+          sourceDir: workspaceDir,
+          artifactPaths: this.config.artifactPaths,
+          architectureTag,
+        });
+      }
+
+      const target: TargetAssignment = record?.target ?? {
+        workerId: 0,
+        legIndex: this.legCounter,
+        baselineScore: 0,
+        targetScore: 0,
+        aggressiveness: this.config.targetAggressiveness,
+        profile: 'balanced',
+        direction: this.config.direction,
+        rationale: 'external leg commit',
+      };
+
+      const entry: LegLogEntry = {
+        legId: legId || 'external',
+        legIndex: record?.legIndex ?? this.legCounter,
+        workerId: record?.workerId ?? 0,
+        parentArtifactId: record?.parentArtifactId ?? null,
+        publishedArtifactId: publishedArtifact?.id ?? null,
+        backtracked: record?.backtracked ?? false,
+        peerChatEnabled: this.config.allow_peer_chat,
+        diffSummary,
+        target,
+        evalResult,
+        judgeDecision,
+        costUsd,
+        finalScore: evalValid ? evalResult.score : null,
+        improved: publishedArtifact !== null,
+        wiped,
+        tampered,
+        startedAt: record?.startedAt ?? new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+        durationMs: record ? Date.now() - record.startMs : 0,
+        status: wiped ? 'aborted' : tampered || !evalValid ? 'failed' : 'completed',
+      };
+
+      this.logger.append(entry);
+      return { entry, evalResult, publishedArtifact };
+    } finally {
+      if (record) {
+        this.activeLegs.delete(record.legId);
+      }
+      safeWipeDir(workspaceDir);
+    }
+  }
+}
+
+const TOOL_DEFINITIONS = [
+  {
+    name: 'relay_init',
+    description: 'Initialize/save relay-swarm config and optionally seed an initial clean artifact snapshot into the read-only Artifact Store.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        dataDir: { type: 'string', description: 'Directory for config, artifact store, workspaces, and logs.' },
+        seedDir: { type: 'string', description: 'Optional directory containing initial clean artifact files.' },
+        initialScore: { type: 'number', description: 'Baseline score for seeded artifact.' },
+        architectureTag: { type: 'string', description: 'Optional architecture tag for seeded artifact.' },
+        config: { type: 'object', description: 'Partial RelaySwarmConfig overrides.' },
+      },
+    },
+  },
+  {
+    name: 'relay_configure',
+    description: 'Read or update relay-swarm configuration (allow_peer_chat, concurrency, direction, backtrackProb, legTimeoutMs, legBudgetUsd, globalBudgetUsd, evalCommand, etc.).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        allow_peer_chat: { type: 'boolean' },
+        concurrency: { type: 'number' },
+        direction: { type: 'string', enum: ['min', 'max'] },
+        backtrackProb: { type: 'number' },
+        legTimeoutMs: { type: 'number' },
+        legBudgetUsd: { type: 'number' },
+        globalBudgetUsd: { type: 'number' },
+        maxTotalLegs: { type: 'number' },
+        topK: { type: 'number' },
+        evalCommand: { type: 'string' },
+        artifactPaths: { type: 'array', items: { type: 'string' } },
+      },
+    },
+  },
+  {
+    name: 'relay_status',
+    description: 'Return current best artifact, score, Top-K count, spent/remaining budget, and total legs.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+    },
+  },
+  {
+    name: 'relay_get_logs',
+    description: 'Return score trajectory and summary stats from RelayLogger.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'number', description: 'Optional max number of most recent entries to return.' },
+      },
+    },
+  },
+  {
+    name: 'relay_next_leg_spec',
+    description: 'Prepare the next clean isolated leg spec (workspace materialized from sampled Top-K/best artifact + dynamic aggressive target score).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workerId: { type: 'number', description: 'Optional worker slot ID.' },
+      },
+    },
+  },
+  {
+    name: 'relay_commit_leg',
+    description: 'Evaluate a finished leg workspace via runIsolatedEval, run stall judge check, optionally publish improved clean artifact, wipe workspace, and append log entry.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        legId: { type: 'string', description: 'Leg ID returned by relay_next_leg_spec.' },
+        workspaceDir: { type: 'string', description: 'Optional explicit workspace dir fallback.' },
+        costUsd: { type: 'number', description: 'Actual cost spent during this leg.' },
+        architectureTag: { type: 'string', description: 'Optional tag describing the approach tried.' },
+        observations: { type: 'array', description: 'Optional array of JudgeObservation records.' },
+      },
+      required: ['legId'],
+    },
+  },
+  {
+    name: 'relay_stop',
+    description: 'Request a graceful stop of the active relay swarm by writing <dataDir>/stop.flag so external runners and relay_next_leg_spec halt launching new legs.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        reason: { type: 'string', description: 'Optional reason for requesting stop.' },
+      },
+    },
+  },
+];
+
+export function startMcpServer(initialDataDir?: string): void {
+  const state = new RelayMcpServerState(initialDataDir);
+
+  const rl = readline.createInterface({
+    input: process.stdin,
+    crlfDelay: Infinity,
+  });
+
+  const handleRequest = async (req: JsonRpcRequest): Promise<void> => {
+    const hasId = req.id !== undefined && req.id !== null;
+    const id = req.id ?? null;
+
+    if (req.method === 'notifications/initialized') {
+      return;
+    }
+
+    if (req.method === 'initialize') {
+      if (hasId) {
+        writeResponse({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            protocolVersion: '2024-11-05',
+            capabilities: {
+              tools: {},
+            },
+            serverInfo: {
+              name: 'relay-swarm',
+              version: '1.0.0',
+            },
+          },
+        });
+      }
+      return;
+    }
+
+    if (req.method === 'tools/list') {
+      if (hasId) {
+        writeResponse({
+          jsonrpc: '2.0',
+          id,
+          result: { tools: TOOL_DEFINITIONS },
+        });
+      }
+      return;
+    }
+
+    if (req.method === 'tools/call') {
+      const params = req.params ?? {};
+      const toolName = typeof params.name === 'string' ? params.name : '';
+      const args = (params.arguments && typeof params.arguments === 'object')
+        ? (params.arguments as Record<string, unknown>)
+        : {};
+
+      try {
+        let result: unknown;
+        switch (toolName) {
+          case 'relay_init':
+            result = await state.handleInit(args);
+            break;
+          case 'relay_configure':
+            result = state.handleConfigure(args);
+            break;
+          case 'relay_status':
+            result = state.handleStatus();
+            break;
+          case 'relay_get_logs':
+            result = state.handleGetLogs(args);
+            break;
+          case 'relay_next_leg_spec':
+            result = await state.handleNextLegSpec(args);
+            break;
+          case 'relay_commit_leg':
+            result = await state.handleCommitLeg(args);
+            break;
+          case 'relay_stop':
+            result = state.handleStop(args);
+            break;
+          default:
+            if (hasId) {
+              writeResponse({
+                jsonrpc: '2.0',
+                id,
+                error: { code: -32601, message: `Unknown tool: ${toolName}` },
+              });
+            }
+            return;
+        }
+
+        if (hasId) {
+          writeResponse({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [{ type: 'text', text: JSON.stringify(result, null, 2) }],
+            },
+          });
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        logError(`Tool ${toolName} failed: ${msg}`);
+        if (hasId) {
+          writeResponse({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              isError: true,
+              content: [{ type: 'text', text: JSON.stringify({ error: msg }) }],
+            },
+          });
+        }
+      }
+      return;
+    }
+
+    if (hasId) {
+      writeResponse({
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32601, message: `Method not found: ${req.method}` },
+      });
+    }
+  };
+
+  rl.on('line', (line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+
+    let parsed: JsonRpcRequest;
+    try {
+      parsed = JSON.parse(trimmed) as JsonRpcRequest;
+    } catch {
+      writeResponse({
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32700, message: 'Parse error' },
+      });
+      return;
+    }
+
+    void handleRequest(parsed).catch((err) => {
+      logError(`Unhandled request error: ${err instanceof Error ? err.message : String(err)}`);
+    });
+  });
+
+  rl.on('close', () => {
+    process.exit(0);
+  });
+
+  process.on('SIGINT', () => {
+    rl.close();
+  });
+  process.on('SIGTERM', () => {
+    rl.close();
+  });
+}
+
+// Direct entrypoint detection for both Bun and Node
+const isMain = (() => {
+  try {
+    if (typeof (globalThis as { Bun?: { main?: string } }).Bun !== 'undefined') {
+      return (globalThis as { Bun?: { main?: string } }).Bun?.main === import.meta.url ||
+        (process.argv[1] !== undefined && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname));
+    }
+    return process.argv[1] !== undefined &&
+      path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname);
+  } catch {
+    return false;
+  }
+})();
+
+if (isMain) {
+  startMcpServer();
+}

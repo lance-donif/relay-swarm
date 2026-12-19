@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "relay_swarm": {
+      "command": "bash",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/run-mcp.sh"
+      ],
+      "env": {
+        "RELAY_SWARM_DATA_DIR": "${PLUGIN_DATA}"
+      }
+    }
+  }
+}

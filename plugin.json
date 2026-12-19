@@ -1,0 +1,22 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "relay-swarm",
+  "displayName": "Relay Swarm",
+  "version": "0.1.0",
+  "description": "Run isolated, clean-artifact multi-agent relay swarms using Paradigm scaling laws, stall-judge termination, and reproducible evaluation gates.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "/relay-swarm init — initialize a clean-artifact relay swarm with an isolated eval command",
+    "/relay-swarm config — tune parallelism (K), stall patience, and allow_peer_chat settings",
+    "/relay-swarm status — inspect active relay legs, best artifact score, and judge verdicts"
+  ],
+  "license": "MIT",
+  "keywords": [
+    "swarm",
+    "relay",
+    "optimization",
+    "paradigm",
+    "nanoclimb",
+    "multi-agent"
+  ]
+}

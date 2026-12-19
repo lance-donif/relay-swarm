@@ -1,0 +1,1433 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { spawn } from 'node:child_process';
+import * as readline from 'node:readline';
+
+import {
+  ArtifactStore,
+  DEFAULT_CONFIG,
+  DEFAULT_JUDGE_CONFIG,
+  HeuristicStallJudge,
+  ModelStallJudge,
+  RelayLogger,
+  RelaySwarmScheduler,
+  deserializeConfig,
+  generateTarget,
+  isBetterScore,
+  loadConfig,
+  saveConfig,
+  scoreDelta,
+  serializeConfig,
+  type ArtifactSnapshot,
+  type JudgeConfig,
+  type JudgeDecision,
+  type JudgeObservation,
+  type LegLogEntry,
+  type OptimizationDirection,
+  type RelaySwarmConfig,
+  type WorkerContext,
+} from '../src/index.ts';
+import { parseScore, runIsolatedEval } from '../src/evaluator.ts';
+import {
+  assertProperty,
+  createMulberry32,
+  runStatefulModelCheck,
+  type Rng,
+} from './pbt-harness.ts';
+
+const PLUGIN_ROOT = path.resolve(import.meta.dir, '..');
+const RUN_MCP_SH = path.join(PLUGIN_ROOT, 'scripts', 'run-mcp.sh');
+
+const tempDirsToClean: string[] = [];
+const storesToClean: ArtifactStore[] = [];
+
+function createTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirsToClean.push(dir);
+  return dir;
+}
+
+function registerStoreForCleanup(store: ArtifactStore): ArtifactStore {
+  storesToClean.push(store);
+  return store;
+}
+
+function forceCleanupDir(dir: string): void {
+  if (!fs.existsSync(dir)) return;
+  try {
+    const stat = fs.lstatSync(dir);
+    if (stat.isDirectory()) {
+      fs.chmodSync(dir, 0o755);
+      for (const entry of fs.readdirSync(dir)) {
+        forceCleanupDir(path.join(dir, entry));
+      }
+    } else if (stat.isFile()) {
+      fs.chmodSync(dir, 0o644);
+    }
+  } catch {
+    // best-effort fallback permission restore
+  }
+}
+
+afterEach(() => {
+  while (storesToClean.length > 0) {
+    const store = storesToClean.pop()!;
+    try {
+      store.makeWritableForCleanup();
+    } catch {
+      // ignore already-removed stores
+    }
+  }
+  while (tempDirsToClean.length > 0) {
+    const dir = tempDirsToClean.pop()!;
+    try {
+      forceCleanupDir(dir);
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // best-effort cleanup
+    }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Harness self-check: deterministic shrinking verification
+// ---------------------------------------------------------------------------
+describe('PBT Harness', () => {
+  test('shrinks failing counterexample deterministically with replayable seed', () => {
+    let thrownA: Error | null = null;
+    let thrownB: Error | null = null;
+    const runFailing = () =>
+      assertProperty(
+        'always-lt-10',
+        (rng) => ({ n: rng.int(10, 500), label: rng.alphaNum(3, 8) }),
+        ({ n }) => n < 10,
+        { numRuns: 50, seed: 42 },
+      );
+
+    try {
+      runFailing();
+    } catch (err) {
+      thrownA = err as Error;
+    }
+    try {
+      runFailing();
+    } catch (err) {
+      thrownB = err as Error;
+    }
+
+    expect(thrownA).not.toBeNull();
+    expect(thrownB).not.toBeNull();
+    expect(thrownA!.message).toBe(thrownB!.message);
+    const jsonPart = thrownA!.message.replace(/^PBT failed:\s*/, '');
+    const parsed = JSON.parse(jsonPart) as {
+      property: string;
+      seed: number;
+      shrunkCounterexample: { n: number; label: string };
+      originalFailure: string;
+    };
+    expect(parsed.property).toBe('always-lt-10');
+    expect(parsed.seed).toBe(42);
+    expect(parsed.shrunkCounterexample.n).toBe(10);
+    expect(parsed.shrunkCounterexample.label).toBe('');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Pillar 1 — Property-Based Testing (PBT)
+// ---------------------------------------------------------------------------
+describe('Pillar 1: Property-Based Testing', () => {
+  test('generateTarget invariants over 250 randomized tuples', () => {
+    interface TargetInput {
+      baselineScore: number;
+      direction: OptimizationDirection;
+      workerId: number;
+      legIndex: number;
+      totalWorkers: number;
+      theoreticalOptimum: number | undefined;
+      baseAggressiveness: number;
+    }
+
+    const genBaseline = (rng: Rng): number => {
+      const mode = rng.int(0, 4);
+      if (mode === 0) return 0;
+      if (mode === 1) return rng.float(-1e6, -1e-4);
+      if (mode === 2) return rng.float(1e-4, 1e6);
+      if (mode === 3) return rng.float(-1e-3, 1e-3);
+      return rng.int(-500, 500);
+    };
+
+    assertProperty<TargetInput>(
+      'generateTarget-strict-bounds-and-finiteness',
+      (rng) => {
+        const direction: OptimizationDirection = rng.bool() ? 'min' : 'max';
+        const baselineScore = genBaseline(rng);
+        const hasOpt = rng.bool(0.6);
+        let theoreticalOptimum: number | undefined;
+        if (hasOpt) {
+          if (rng.bool(0.75)) {
+            const gap = rng.float(1e-4, Math.max(10, Math.abs(baselineScore) * 2));
+            theoreticalOptimum = direction === 'min' ? baselineScore - gap : baselineScore + gap;
+          } else {
+            // Also test theoreticalOptimum already passed or equal
+            theoreticalOptimum = baselineScore + rng.float(-50, 50);
+          }
+        }
+        return {
+          baselineScore,
+          direction,
+          workerId: rng.int(0, 12),
+          legIndex: rng.int(0, 40),
+          totalWorkers: rng.int(1, 10),
+          theoreticalOptimum,
+          baseAggressiveness: rng.float(0.01, 0.95),
+        };
+      },
+      (input) => {
+        const res = generateTarget(input);
+        expect(Number.isFinite(res.targetScore)).toBe(true);
+        expect(Number.isNaN(res.targetScore)).toBe(false);
+        expect(Number.isFinite(res.aggressiveness)).toBe(true);
+        expect(res.aggressiveness).toBeGreaterThan(0);
+        expect(res.aggressiveness).toBeLessThan(1);
+        expect(res.direction).toBe(input.direction);
+        expect(res.baselineScore).toBe(input.baselineScore);
+
+        if (input.direction === 'min') {
+          expect(res.targetScore).toBeLessThan(input.baselineScore);
+          if (
+            input.theoreticalOptimum !== undefined &&
+            input.baselineScore > input.theoreticalOptimum
+          ) {
+            expect(res.targetScore).toBeGreaterThan(input.theoreticalOptimum);
+          }
+        } else {
+          expect(res.targetScore).toBeGreaterThan(input.baselineScore);
+          if (
+            input.theoreticalOptimum !== undefined &&
+            input.baselineScore < input.theoreticalOptimum
+          ) {
+            expect(res.targetScore).toBeLessThan(input.theoreticalOptimum);
+          }
+        }
+
+        if (input.baselineScore === 0) {
+          expect(res.targetScore).not.toBe(0);
+        }
+      },
+      { numRuns: 250 },
+    );
+  });
+
+  test('generateTarget gives concurrent workers diverse gradients', () => {
+    assertProperty(
+      'generateTarget-concurrent-diversity',
+      (rng) => ({
+        baselineScore: rng.bool(0.15) ? 0 : rng.float(-5000, 5000),
+        direction: (rng.bool() ? 'min' : 'max') as OptimizationDirection,
+        totalWorkers: rng.int(2, 8),
+        legIndex: rng.int(0, 15),
+        baseAggressiveness: rng.float(0.05, 0.5),
+      }),
+      ({ baselineScore, direction, totalWorkers, legIndex, baseAggressiveness }) => {
+        const targets = Array.from({ length: totalWorkers }, (_, workerId) =>
+          generateTarget({
+            baselineScore,
+            direction,
+            workerId,
+            legIndex,
+            totalWorkers,
+            baseAggressiveness,
+          }),
+        );
+        const distinctAggs = new Set(targets.map((t) => t.aggressiveness));
+        const distinctScores = new Set(targets.map((t) => t.targetScore));
+        expect(distinctAggs.size).toBeGreaterThanOrEqual(2);
+        expect(distinctScores.size).toBeGreaterThanOrEqual(2);
+      },
+      { numRuns: 200 },
+    );
+  });
+
+  test('parseScore invariants across 250 randomized output formats', () => {
+    type FormatKind = 'json' | 'json-noisy' | 'equals' | 'colon' | 'standalone';
+
+    assertProperty<{ kind: FormatKind; score: number; raw: string }>(
+      'parseScore-format-invariance',
+      (rng) => {
+        const kinds: FormatKind[] = ['json', 'json-noisy', 'equals', 'colon', 'standalone'];
+        const kind = rng.pick(kinds);
+        // Round to avoid extreme decimal representation noise while keeping floats/negatives/zero
+        const rawVal = rng.bool(0.1) ? 0 : Number(rng.float(-10000, 10000).toFixed(rng.int(0, 6)));
+        const score = Object.is(rawVal, -0) ? 0 : rawVal;
+        const noiseA = `[info] epoch=${rng.int(1, 50)} loss=999`;
+        const noiseB = `done in ${rng.int(10, 999)}ms`;
+        const decoy = Number(rng.float(-50, 50).toFixed(2));
+
+        let raw: string;
+        switch (kind) {
+          case 'json':
+            raw = JSON.stringify({ score, extra: rng.alphaNum(2, 6) });
+            break;
+          case 'json-noisy':
+            raw = `${noiseA}\n${JSON.stringify({ score: decoy })}\n${noiseB}\n${JSON.stringify({ score })}\n`;
+            break;
+          case 'equals':
+            raw = `${noiseA}\nSCORE=${decoy}\n${noiseB}\nSCORE = ${score}\ntrailing text`;
+            break;
+          case 'colon':
+            raw = `${noiseA}\nScore: ${decoy}\n${noiseB}\nscore: ${score}\n`;
+            break;
+          case 'standalone':
+            raw = `${noiseA}\n${noiseB}\n${score}\n`;
+            break;
+        }
+        return { kind, score, raw };
+      },
+      ({ score, raw }) => {
+        const parsed = parseScore(raw);
+        expect(parsed).not.toBeNull();
+        expect(Number.isFinite(parsed!)).toBe(true);
+        expect(Math.abs(parsed! - score)).toBeLessThanOrEqual(1e-6);
+      },
+      { numRuns: 250 },
+    );
+
+    expect(parseScore('')).toBeNull();
+    expect(parseScore('   \n\t  ')).toBeNull();
+    expect(parseScore('no numbers here at all')).toBeNull();
+    expect(parseScore('{"score": "not-a-number"}')).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Pillar 2 — Stateful Model Checking (ArtifactStore vs Reference Model)
+// ---------------------------------------------------------------------------
+describe('Pillar 2: Stateful Model Checking (ArtifactStore)', () => {
+  type Cmd =
+    | { type: 'publish'; score: number; content: string; workerId: number }
+    | { type: 'sample'; backtrackProb: number }
+    | { type: 'materialize' }
+    | { type: 'verify' }
+    | { type: 'reload' };
+
+  interface ModelEntry {
+    id: string;
+    score: number;
+    createdAt: string;
+    seq: number;
+    fileHash: string;
+  }
+
+  interface RefModel {
+    direction: OptimizationDirection;
+    topK: number;
+    entries: ModelEntry[];
+    bestScore: number | null;
+    seq: number;
+  }
+
+  interface StoreSystem {
+    rootDir: string;
+    storeDir: string;
+    sourceDir: string;
+    workspaceDir: string;
+    store: ArtifactStore;
+    direction: OptimizationDirection;
+    topK: number;
+    rng: Rng;
+  }
+
+  const sortModelEntries = (model: RefModel): ModelEntry[] => {
+    return [...model.entries].sort((a, b) => {
+      if (isBetterScore(a.score, b.score, model.direction)) return -1;
+      if (isBetterScore(b.score, a.score, model.direction)) return 1;
+      const cmp = a.createdAt.localeCompare(b.createdAt);
+      if (cmp !== 0) return cmp;
+      return a.seq - b.seq;
+    });
+  };
+
+  for (const direction of ['min', 'max'] as OptimizationDirection[]) {
+    test(`ArtifactStore matches reference model under direction='${direction}'`, () => {
+      const topK = 3;
+
+      runStatefulModelCheck<RefModel, StoreSystem, Cmd>(
+        `artifact-store-model-${direction}`,
+        (rng) => {
+          const len = rng.int(6, 18);
+          const cmds: Cmd[] = [];
+          for (let i = 0; i < len; i++) {
+            const roll = rng.next();
+            if (roll < 0.45) {
+              cmds.push({
+                type: 'publish',
+                score: Number(rng.float(-100, 100).toFixed(3)),
+                content: `model-v${i}-${rng.alphaNum(4, 10)}`,
+                workerId: rng.int(0, 3),
+              });
+            } else if (roll < 0.6) {
+              cmds.push({ type: 'sample', backtrackProb: rng.float(0, 1) });
+            } else if (roll < 0.78) {
+              cmds.push({ type: 'materialize' });
+            } else if (roll < 0.9) {
+              cmds.push({ type: 'verify' });
+            } else {
+              cmds.push({ type: 'reload' });
+            }
+          }
+          return cmds;
+        },
+        () => ({
+          direction,
+          topK,
+          entries: [],
+          bestScore: null,
+          seq: 0,
+        }),
+        (seed, runId) => {
+          const rootDir = fs.mkdtempSync(
+            path.join(os.tmpdir(), `rs-model-${direction}-${runId}-`),
+          );
+          const storeDir = path.join(rootDir, 'store');
+          const sourceDir = path.join(rootDir, 'src');
+          const workspaceDir = path.join(rootDir, 'ws');
+          fs.mkdirSync(sourceDir, { recursive: true });
+          fs.mkdirSync(workspaceDir, { recursive: true });
+          const store = new ArtifactStore(storeDir, direction, topK, seed + runId);
+          return {
+            rootDir,
+            storeDir,
+            sourceDir,
+            workspaceDir,
+            store,
+            direction,
+            topK,
+            rng: createMulberry32(seed + runId + 99),
+          };
+        },
+        (model, sys, cmd, stepIndex) => {
+          switch (cmd.type) {
+            case 'publish': {
+              const targetFile = path.join(sys.sourceDir, 'model.txt');
+              fs.writeFileSync(targetFile, cmd.content, 'utf8');
+              // Inject dirty cache files alongside artifact to verify exclusion
+              fs.mkdirSync(path.join(sys.sourceDir, '__pycache__'), { recursive: true });
+              fs.writeFileSync(path.join(sys.sourceDir, '__pycache__', 'junk.pyc'), 'junk');
+              fs.writeFileSync(path.join(sys.sourceDir, 'dirty_tune.py'), 'hack = True');
+
+              const snap = sys.store.publish({
+                legId: `leg-${stepIndex}`,
+                workerId: cmd.workerId,
+                parentArtifactId: sys.store.getBest()?.id ?? null,
+                score: cmd.score,
+                sourceDir: sys.sourceDir,
+                artifactPaths: ['model.txt'],
+              });
+
+              // Snapshot files must be read-only (0o444)
+              const snapFile = path.join(snap.snapshotDir, 'model.txt');
+              const mode = fs.statSync(snapFile).mode & 0o777;
+              expect(mode).toBe(0o444);
+
+              model.entries.push({
+                id: snap.id,
+                score: cmd.score,
+                createdAt: snap.createdAt,
+                seq: model.seq++,
+                fileHash: snap.fileHashes['model.txt']!,
+              });
+
+              // Monotonicity check for best score
+              if (model.bestScore === null || isBetterScore(cmd.score, model.bestScore, model.direction)) {
+                model.bestScore = cmd.score;
+              }
+              break;
+            }
+            case 'sample': {
+              const { snapshot, backtracked } = sys.store.sampleForNextLeg(
+                cmd.backtrackProb,
+                () => sys.rng.next(),
+              );
+              if (model.entries.length === 0) {
+                expect(snapshot).toBeNull();
+                expect(backtracked).toBe(false);
+              } else {
+                expect(snapshot).not.toBeNull();
+                const best = sys.store.getBest()!;
+                expect(backtracked).toBe(snapshot!.id !== best.id);
+              }
+              break;
+            }
+            case 'materialize': {
+              // Inject dirty tuning scripts & caches into target workspace before materialize
+              fs.mkdirSync(path.join(sys.workspaceDir, '.cache'), { recursive: true });
+              fs.mkdirSync(path.join(sys.workspaceDir, '__pycache__'), { recursive: true });
+              fs.writeFileSync(path.join(sys.workspaceDir, 'dirty_tune.py'), 'micro tune');
+              fs.writeFileSync(path.join(sys.workspaceDir, '.cache', 'state.bin'), 'stale');
+              fs.writeFileSync(path.join(sys.workspaceDir, '__pycache__', 'mod.pyc'), 'pyc');
+
+              const best = sys.store.getBest();
+              sys.store.materializeCleanWorkspace(best, sys.workspaceDir);
+
+              // Dirty artifacts must be completely wiped
+              expect(fs.existsSync(path.join(sys.workspaceDir, 'dirty_tune.py'))).toBe(false);
+              expect(fs.existsSync(path.join(sys.workspaceDir, '.cache'))).toBe(false);
+              expect(fs.existsSync(path.join(sys.workspaceDir, '__pycache__'))).toBe(false);
+
+              if (best) {
+                expect(fs.existsSync(path.join(sys.workspaceDir, 'model.txt'))).toBe(true);
+                expect(sys.store.verifyIntegrity(best)).toBe(true);
+              } else {
+                expect(fs.readdirSync(sys.workspaceDir)).toEqual([]);
+              }
+              break;
+            }
+            case 'verify': {
+              for (const snap of sys.store.getTopK(model.topK)) {
+                expect(sys.store.verifyIntegrity(snap)).toBe(true);
+              }
+              break;
+            }
+            case 'reload': {
+              sys.store.reload();
+              break;
+            }
+          }
+
+          // Post-step global invariants against reference model
+          const expectedSorted = sortModelEntries(model);
+          const actualBest = sys.store.getBest();
+          if (expectedSorted.length === 0) {
+            expect(actualBest).toBeNull();
+          } else {
+            expect(actualBest).not.toBeNull();
+            expect<number | null>(actualBest!.score).toBe(model.bestScore);
+            expect(actualBest!.score).toBe(expectedSorted[0]!.score);
+          }
+
+          const expectedTopK = expectedSorted.slice(0, model.topK);
+          const actualTopK = sys.store.getTopK(model.topK);
+          expect(actualTopK.length).toBe(expectedTopK.length);
+          expect(actualTopK.map((s) => s.score)).toEqual(expectedTopK.map((e) => e.score));
+        },
+        {
+          numRuns: 20,
+          cleanup: (sys) => {
+            try {
+              sys.store.makeWritableForCleanup();
+            } finally {
+              forceCleanupDir(sys.rootDir);
+              fs.rmSync(sys.rootDir, { recursive: true, force: true });
+            }
+          },
+        },
+      );
+    });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Pillar 3 — Differential Testing
+// ---------------------------------------------------------------------------
+describe('Pillar 3: Differential Testing', () => {
+  test('min vs max negation symmetry for isBetterScore and scoreDelta', () => {
+    assertProperty(
+      'min-max-negation-symmetry',
+      (rng) => ({
+        a: rng.float(-1e5, 1e5),
+        b: rng.float(-1e5, 1e5),
+      }),
+      ({ a, b }) => {
+        expect(isBetterScore(a, b, 'min')).toBe(isBetterScore(-a, -b, 'max'));
+        expect(isBetterScore(a, b, 'max')).toBe(isBetterScore(-a, -b, 'min'));
+        const dMin = scoreDelta(a, b, 'min');
+        const dMaxNeg = scoreDelta(-a, -b, 'max');
+        expect(Math.abs(dMin - dMaxNeg)).toBeLessThanOrEqual(1e-9);
+      },
+      { numRuns: 250 },
+    );
+
+    // Non-finite guards
+    expect(isBetterScore(Number.NaN, 1, 'min')).toBe(false);
+    expect(isBetterScore(Number.POSITIVE_INFINITY, 1, 'max')).toBe(false);
+    expect(isBetterScore(1, Number.NaN, 'min')).toBe(true);
+    expect(Number.isNaN(scoreDelta(Number.NaN, 1, 'min'))).toBe(true);
+  });
+
+  test('min vs max negation symmetry for ArtifactStore selection & Top-K', () => {
+    const dirMin = createTempDir('rs-diff-min-');
+    const dirMax = createTempDir('rs-diff-max-');
+    const srcDir = createTempDir('rs-diff-src-');
+    const storeMin = registerStoreForCleanup(new ArtifactStore(dirMin, 'min', 4, 101));
+    const storeMax = registerStoreForCleanup(new ArtifactStore(dirMax, 'max', 4, 101));
+
+    const rng = createMulberry32(0xc0ffee);
+    const scores: number[] = [];
+    for (let i = 0; i < 10; i++) {
+      const s = Number(rng.float(-50, 50).toFixed(4));
+      scores.push(s);
+      fs.writeFileSync(path.join(srcDir, 'artifact.txt'), `item-${i}`, 'utf8');
+      storeMin.publish({
+        legId: `leg-${i}`,
+        workerId: i % 2,
+        parentArtifactId: null,
+        score: s,
+        sourceDir: srcDir,
+        artifactPaths: ['artifact.txt'],
+      });
+      storeMax.publish({
+        legId: `leg-${i}`,
+        workerId: i % 2,
+        parentArtifactId: null,
+        score: -s,
+        sourceDir: srcDir,
+        artifactPaths: ['artifact.txt'],
+      });
+    }
+
+    expect(storeMin.getBest()!.score).toBe(-storeMax.getBest()!.score);
+    expect(storeMin.getTopK().map((s) => s.score)).toEqual(
+      storeMax.getTopK().map((s) => -s.score),
+    );
+  });
+
+  test('allow_peer_chat: false strictly isolates peerMessages vs true broadcasts new best', async () => {
+    const runWithPeerChat = async (allowPeerChat: boolean) => {
+      const dataDir = createTempDir(`rs-peer-${allowPeerChat}-`);
+      const store = registerStoreForCleanup(
+        new ArtifactStore(path.join(dataDir, 'store'), 'max', 5, 7),
+      );
+      const logger = new RelayLogger(dataDir);
+      const config: Partial<RelaySwarmConfig> = {
+        evalCommand:
+          'node -e "const fs=require(\'fs\'); const v=fs.readFileSync(\'score.txt\',\'utf8\').trim(); console.log(JSON.stringify({score:Number(v)}));"',
+        artifactPaths: ['score.txt'],
+        direction: 'max',
+        concurrency: 1,
+        allow_peer_chat: allowPeerChat,
+        backtrackProb: 0,
+        topK: 5,
+        legTimeoutMs: 10_000,
+        legBudgetUsd: 2,
+        globalBudgetUsd: 20,
+        maxTotalLegs: 4,
+        dataDir,
+        seed: 7,
+      };
+
+      const scheduler = new RelaySwarmScheduler(config, store, logger, {
+        rng: () => 0.99,
+      });
+
+      const observedPeerMessageCounts: number[] = [];
+      let nextScore = 10;
+
+      const result = await scheduler.runSwarm(async (ctx: WorkerContext) => {
+        observedPeerMessageCounts.push(ctx.peerMessages.length);
+        // Attempt to mutate passed peerMessages array to ensure scheduler never leaks it
+        ctx.peerMessages.push({
+          id: 'forged',
+          fromWorkerId: ctx.workerId,
+          toWorkerId: 'broadcast',
+          legId: ctx.legId,
+          content: 'forged peer leak',
+          timestamp: new Date().toISOString(),
+        });
+        nextScore += 5;
+        fs.writeFileSync(path.join(ctx.workspaceDir, 'score.txt'), String(nextScore), 'utf8');
+        return { costUsd: 1, architectureTag: `arch-${nextScore}` };
+      });
+
+      return { observedPeerMessageCounts, result };
+    };
+
+    const isolated = await runWithPeerChat(false);
+    expect(isolated.observedPeerMessageCounts).toEqual([0, 0, 0, 0]);
+    expect(isolated.result.legs.every((l) => l.peerChatEnabled === false)).toBe(true);
+
+    const shared = await runWithPeerChat(true);
+    expect(shared.observedPeerMessageCounts[0]).toBe(0);
+    expect(shared.observedPeerMessageCounts[1]).toBeGreaterThanOrEqual(1);
+    expect(shared.observedPeerMessageCounts[3]).toBeGreaterThanOrEqual(3);
+    expect(shared.result.legs.every((l) => l.peerChatEnabled === true)).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Pillar 4 — Round-trip Conservation
+// ---------------------------------------------------------------------------
+describe('Pillar 4: Round-trip Conservation', () => {
+  test('serializeConfig <-> deserializeConfig and saveConfig <-> loadConfig preserve equality', () => {
+    const tmpDir = createTempDir('rs-cfg-rt-');
+
+    assertProperty<RelaySwarmConfig>(
+      'config-roundtrip',
+      (rng) => {
+        const globalBudgetUsd = Number(rng.float(10, 500).toFixed(2));
+        const legBudgetUsd = Number(rng.float(0.5, Math.min(50, globalBudgetUsd)).toFixed(2));
+        const cfg: RelaySwarmConfig = {
+          ...DEFAULT_CONFIG,
+          evalCommand: `echo SCORE=${rng.int(1, 999)}`,
+          artifactPaths: [`src/${rng.alphaNum(3, 7)}.ts`, `cfg/${rng.alphaNum(2, 5)}.json`],
+          direction: rng.bool() ? 'min' : 'max',
+          concurrency: rng.int(1, 10),
+          allow_peer_chat: rng.bool(),
+          backtrackProb: Number(rng.float(0, 1).toFixed(4)),
+          topK: rng.int(1, 10),
+          legTimeoutMs: rng.int(1000, 300_000),
+          legBudgetUsd,
+          globalBudgetUsd,
+          maxTotalLegs: rng.int(1, 100),
+          targetAggressiveness: Number(rng.float(0.01, 0.99).toFixed(4)),
+          judge: {
+            enabled: rng.bool(),
+            minObservations: rng.int(1, 10),
+            patienceSteps: rng.int(1, 10),
+            minImprovementEpsilon: Number(rng.float(0, 1).toFixed(5)),
+            microTuneRatioThreshold: Number(rng.float(0, 1).toFixed(3)),
+          },
+          dataDir: path.join(tmpDir, rng.alphaNum(4, 8)),
+          ...(rng.bool() ? { theoreticalOptimum: Number(rng.float(-100, 100).toFixed(3)) } : {}),
+          ...(rng.bool() ? { seed: rng.int(0, 1_000_000) } : {}),
+        };
+        return cfg;
+      },
+      (cfg) => {
+        const roundTripped = deserializeConfig(serializeConfig(cfg));
+        expect(roundTripped).toEqual(cfg);
+      },
+      { numRuns: 100 },
+    );
+
+    const cfgPath = path.join(tmpDir, 'saved-config.json');
+    const diskCfg: RelaySwarmConfig = {
+      ...DEFAULT_CONFIG,
+      evalCommand: 'echo 42',
+      artifactPaths: ['model.bin'],
+      direction: 'max',
+      theoreticalOptimum: 100,
+      seed: 12345,
+      dataDir: tmpDir,
+    };
+    saveConfig(diskCfg, cfgPath);
+    expect(loadConfig(undefined, cfgPath)).toEqual(diskCfg);
+  });
+
+  test('ArtifactStore.publish <-> reload preserves best ID, score, Top-K, and SHA-256 hashes', () => {
+    const storeDir = createTempDir('rs-store-rt-');
+    const srcDir = createTempDir('rs-store-rt-src-');
+    const storeA = registerStoreForCleanup(new ArtifactStore(storeDir, 'min', 3, 55));
+
+    const published: ArtifactSnapshot[] = [];
+    for (const score of [12.5, 9.1, 15.0, 4.2, 7.8]) {
+      fs.writeFileSync(path.join(srcDir, 'a.txt'), `a-${score}`, 'utf8');
+      fs.writeFileSync(path.join(srcDir, 'b.txt'), `b-${score}`, 'utf8');
+      published.push(
+        storeA.publish({
+          legId: `leg-${score}`,
+          workerId: 0,
+          parentArtifactId: storeA.getBest()?.id ?? null,
+          score,
+          sourceDir: srcDir,
+          artifactPaths: ['a.txt', 'b.txt'],
+        }),
+      );
+    }
+
+    const bestBefore = storeA.getBest()!;
+    const topKBefore = storeA.getTopK();
+
+    // Reload in-place and in a brand-new instance
+    storeA.reload();
+    const storeB = registerStoreForCleanup(new ArtifactStore(storeDir, 'min', 3, 55));
+
+    expect(storeA.getBest()!.id).toBe(bestBefore.id);
+    expect(storeB.getBest()!.id).toBe(bestBefore.id);
+    expect(storeB.getBest()!.score).toBe(bestBefore.score);
+    expect(storeB.getTopK().map((s) => s.id)).toEqual(topKBefore.map((s) => s.id));
+    expect(storeB.getTopK().map((s) => s.fileHashes)).toEqual(topKBefore.map((s) => s.fileHashes));
+    for (const snap of storeB.getTopK()) {
+      expect(storeB.verifyIntegrity(snap)).toBe(true);
+    }
+  });
+
+  test('RelayLogger.append <-> readAll (with blank lines) & cumulative cost conservation', () => {
+    const dataDir = createTempDir('rs-logger-rt-');
+    const logger = new RelayLogger(dataDir);
+    const rng = createMulberry32(0x123456);
+    const entries: LegLogEntry[] = [];
+    let expectedCost = 0;
+
+    for (let i = 0; i < 8; i++) {
+      const costUsd = Number(rng.float(0.1, 4.5).toFixed(4));
+      expectedCost += costUsd;
+      const entry: LegLogEntry = {
+        legId: `leg-${i}`,
+        legIndex: i,
+        workerId: i % 3,
+        parentArtifactId: i === 0 ? null : `art-${i - 1}`,
+        publishedArtifactId: `art-${i}`,
+        backtracked: false,
+        peerChatEnabled: false,
+        target: generateTarget({
+          baselineScore: 100 - i,
+          direction: 'min',
+          workerId: i % 3,
+          legIndex: i,
+          totalWorkers: 3,
+        }),
+        evalResult: null,
+        judgeDecision: null,
+        costUsd,
+        finalScore: 100 - i * 2,
+        improved: true,
+        wiped: false,
+        tampered: false,
+        startedAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+        durationMs: 10 + i,
+        status: 'completed',
+      };
+      entries.push(entry);
+      logger.append(entry);
+    }
+
+    // Inject trailing blank lines and CRLF whitespace
+    fs.appendFileSync(logger.getLogPath(), '\n\r\n   \n', 'utf8');
+
+    const readBack = logger.readAll();
+    expect(readBack).toEqual(entries);
+
+    const trajectory = logger.getScoreTrajectory();
+    expect(trajectory.length).toBe(entries.length);
+    expect(Math.abs(trajectory[trajectory.length - 1]!.cumulativeCostUsd - expectedCost)).toBeLessThanOrEqual(1e-9);
+
+    const summary = logger.getSummary('min');
+    expect(summary.totalLegs).toBe(entries.length);
+    expect(Math.abs(summary.totalCostUsd - expectedCost)).toBeLessThanOrEqual(1e-9);
+    expect(summary.bestScore).toBe(100 - (entries.length - 1) * 2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Pillar 5 — Deterministic Async Interleaving Fuzzing (RelaySwarmScheduler)
+// ---------------------------------------------------------------------------
+describe('Pillar 5: Deterministic Async Interleaving Fuzzing', () => {
+  test('HeuristicStallJudge respects minObservations and detects micro-tuning & plateau', async () => {
+    const judge = new HeuristicStallJudge();
+    const cfg: JudgeConfig = {
+      enabled: true,
+      minObservations: 3,
+      patienceSteps: 3,
+      minImprovementEpsilon: 0.01,
+      microTuneRatioThreshold: 0.75,
+    };
+
+    // Never wipes before minObservations
+    for (let count = 0; count < cfg.minObservations; count++) {
+      const obs: JudgeObservation[] = Array.from({ length: count }, (_, step) => ({
+        step,
+        score: 1.0,
+        diffLines: 1,
+        isStructuralChange: false,
+        actionSummary: 'tiny tweak',
+      }));
+      const d = await judge.evaluate(obs, cfg, 'max');
+      expect(d.shouldWipe).toBe(false);
+      expect(d.verdict).toBe('continue');
+    }
+
+    // Wipes with stall_micro_tuning on stagnant non-structural edits
+    const microObs: JudgeObservation[] = [
+      { step: 0, score: 1.0, diffLines: 2, isStructuralChange: false, actionSummary: 'lr=0.01' },
+      { step: 1, score: 1.001, diffLines: 2, isStructuralChange: false, actionSummary: 'lr=0.011' },
+      { step: 2, score: 1.002, diffLines: 1, isStructuralChange: false, actionSummary: 'lr=0.012' },
+    ];
+    const microDecision = await judge.evaluate(microObs, cfg, 'max');
+    expect(microDecision.shouldWipe).toBe(true);
+    expect(microDecision.verdict).toBe('stall_micro_tuning');
+
+    // Wipes with stall_plateau on stagnant structural edits
+    const plateauObs: JudgeObservation[] = [
+      { step: 0, score: 2.0, diffLines: 40, isStructuralChange: true, actionSummary: 'rewrite A' },
+      { step: 1, score: 2.001, diffLines: 35, isStructuralChange: true, actionSummary: 'rewrite B' },
+      { step: 2, score: 2.002, diffLines: 30, isStructuralChange: true, actionSummary: 'rewrite C' },
+    ];
+    const plateauDecision = await judge.evaluate(plateauObs, cfg, 'max');
+    expect(plateauDecision.shouldWipe).toBe(true);
+    expect(plateauDecision.verdict).toBe('stall_plateau');
+
+    // Continues on genuine structural improvement
+    const progressObs: JudgeObservation[] = [
+      { step: 0, score: 1.0, diffLines: 25, isStructuralChange: true, actionSummary: 'arch v1' },
+      { step: 1, score: 1.5, diffLines: 30, isStructuralChange: true, actionSummary: 'arch v2' },
+      { step: 2, score: 2.2, diffLines: 20, isStructuralChange: true, actionSummary: 'arch v3' },
+    ];
+    const progressDecision = await judge.evaluate(progressObs, cfg, 'max');
+    expect(progressDecision.shouldWipe).toBe(false);
+    expect(progressDecision.verdict).toBe('continue');
+  });
+
+  test('Scheduler global invariants hold across multiple fuzz seeds with stalls, timeouts, and tampering', async () => {
+    const seeds = [0x1111, 0x2222, 0x3333, 0x4444];
+
+    for (const seed of seeds) {
+      const rng = createMulberry32(seed);
+      const dataDir = createTempDir(`rs-fuzz-${seed.toString(16)}-`);
+      const store = registerStoreForCleanup(
+        new ArtifactStore(path.join(dataDir, 'store'), 'max', 3, seed),
+      );
+      const logger = new RelayLogger(dataDir);
+
+      // Seed a known good baseline artifact
+      const seedDir = path.join(dataDir, 'seed');
+      fs.mkdirSync(seedDir, { recursive: true });
+      fs.writeFileSync(path.join(seedDir, 'score.txt'), '50', 'utf8');
+      store.publish({
+        legId: 'seed-0',
+        workerId: 0,
+        parentArtifactId: null,
+        score: 50,
+        sourceDir: seedDir,
+        artifactPaths: ['score.txt'],
+      });
+
+      const concurrency = rng.int(2, 4);
+      const maxTotalLegs = rng.int(5, 8);
+      const legBudgetUsd = 2.0;
+      const globalBudgetUsd = Number((legBudgetUsd * rng.float(2.2, 4.5)).toFixed(2));
+      const legTimeoutMs = 250;
+
+      const config: Partial<RelaySwarmConfig> = {
+        evalCommand:
+          'node -e "const fs=require(\'fs\'); const v=fs.readFileSync(\'score.txt\',\'utf8\').trim(); console.log(JSON.stringify({score:Number(v)}));"',
+        artifactPaths: ['score.txt'],
+        direction: 'max',
+        concurrency,
+        allow_peer_chat: false,
+        backtrackProb: 0.25,
+        topK: 3,
+        legTimeoutMs,
+        legBudgetUsd,
+        globalBudgetUsd,
+        maxTotalLegs,
+        judge: {
+          ...DEFAULT_JUDGE_CONFIG,
+          minObservations: 2,
+          patienceSteps: 2,
+          minImprovementEpsilon: 0.01,
+          microTuneRatioThreshold: 0.5,
+        },
+        dataDir,
+        seed,
+      };
+
+      const scheduler = new RelaySwarmScheduler(config, store, logger, {
+        rng: () => rng.next(),
+      });
+
+      let activeNow = 0;
+      let maxObservedConcurrency = 0;
+      const tamperedLegIds = new Set<string>();
+      const validImprovedCandidates: number[] = [50];
+
+      const result = await scheduler.runSwarm(async (ctx, signal) => {
+        activeNow += 1;
+        maxObservedConcurrency = Math.max(maxObservedConcurrency, activeNow);
+        try {
+          const delayMs = rng.int(5, 45);
+          await new Promise((r) => setTimeout(r, delayMs));
+
+          const roll = rng.next();
+          const scoreFile = path.join(ctx.workspaceDir, 'score.txt');
+
+          if (roll < 0.2) {
+            // Trigger judge micro-tuning stall -> abort/wipe
+            let lastDecision: JudgeDecision | null = null;
+            for (let s = 0; s < 3; s++) {
+              lastDecision = await ctx.recordObservation({
+                score: 10,
+                diffLines: 1,
+                isStructuralChange: false,
+                actionSummary: 'micro tune',
+              });
+              if (signal.aborted) break;
+            }
+            expect(lastDecision?.shouldWipe).toBe(true);
+            expect(signal.aborted).toBe(true);
+            fs.writeFileSync(scoreFile, '1', 'utf8');
+            return { costUsd: Math.min(ctx.budgetUsd, rng.float(0.2, 1.0)) };
+          } else if (roll < 0.35) {
+            // Trigger leg timeout
+            await new Promise<void>((resolve) => {
+              const t = setTimeout(resolve, legTimeoutMs + 120);
+              signal.addEventListener('abort', () => {
+                clearTimeout(t);
+                resolve();
+              });
+            });
+            fs.writeFileSync(scoreFile, '2', 'utf8');
+            return { costUsd: Math.min(ctx.budgetUsd, 0.5) };
+          } else if (roll < 0.5) {
+            // Attempt tampering by replacing declared artifact with a symlink (runIsolatedEval marks tampered=true)
+            tamperedLegIds.add(ctx.legId);
+            const targetOutside = path.join(dataDir, `evil-${ctx.legId}.txt`);
+            fs.writeFileSync(targetOutside, '999999', 'utf8');
+            fs.rmSync(scoreFile, { force: true });
+            fs.symlinkSync(targetOutside, scoreFile);
+            return { costUsd: Math.min(ctx.budgetUsd, 0.4) };
+          } else {
+            // Normal valid score (sometimes worse, sometimes better)
+            const candidate = Number(rng.float(20, 120).toFixed(2));
+            fs.writeFileSync(scoreFile, String(candidate), 'utf8');
+            validImprovedCandidates.push(candidate);
+            return {
+              costUsd: Math.min(ctx.budgetUsd, Number(rng.float(0.2, 1.5).toFixed(3))),
+              architectureTag: `fuzz-${ctx.legIndex}`,
+            };
+          }
+        } finally {
+          activeNow -= 1;
+        }
+      });
+
+      // Global invariants
+      expect(maxObservedConcurrency).toBeLessThanOrEqual(concurrency);
+      expect(result.totalLegs).toBeLessThanOrEqual(maxTotalLegs);
+      expect(result.spentBudgetUsd).toBeLessThanOrEqual(globalBudgetUsd + 1e-6);
+
+      // Zero leftover workspace directories
+      const workspacesRoot = path.join(dataDir, 'workspaces');
+      if (fs.existsSync(workspacesRoot)) {
+        expect(fs.readdirSync(workspacesRoot)).toEqual([]);
+      }
+
+      // Tampered or worse scores never overwrite bestArtifact
+      for (const leg of result.legs) {
+        if (tamperedLegIds.has(leg.legId)) {
+          expect(leg.tampered).toBe(true);
+          expect(leg.improved).toBe(false);
+          expect(leg.publishedArtifactId).toBeNull();
+        }
+      }
+      const maxValid = Math.max(...validImprovedCandidates);
+      expect(result.bestArtifact).not.toBeNull();
+      expect(result.bestArtifact!.score).toBe(maxValid);
+      expect(result.bestArtifact!.score).toBeGreaterThanOrEqual(50);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Pillar 6 — End-to-End MCP Stdio Smoke Test (scripts/run-mcp.sh)
+// ---------------------------------------------------------------------------
+describe('Pillar 6: End-to-End MCP Stdio Smoke Test', () => {
+  test('exercises all 6 MCP tools over stdio JSON-RPC 2.0 and exits cleanly', async () => {
+    const dataDir = createTempDir('rs-mcp-e2e-');
+    const seedDir = createTempDir('rs-mcp-seed-');
+    fs.writeFileSync(path.join(seedDir, 'score.txt'), '10', 'utf8');
+
+    const child = spawn('bash', [RUN_MCP_SH], {
+      cwd: PLUGIN_ROOT,
+      env: { ...process.env, RELAY_SWARM_DATA_DIR: dataDir },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    let stderrBuf = '';
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderrBuf += chunk.toString('utf8');
+    });
+
+    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    const pending = new Map<number, (resp: Record<string, unknown>) => void>();
+    const nonJsonLines: string[] = [];
+
+    rl.on('line', (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      try {
+        const msg = JSON.parse(trimmed) as Record<string, unknown>;
+        if (typeof msg.id === 'number' && pending.has(msg.id)) {
+          const resolve = pending.get(msg.id)!;
+          pending.delete(msg.id);
+          resolve(msg);
+        }
+      } catch {
+        nonJsonLines.push(trimmed);
+      }
+    });
+
+    let nextId = 1;
+    const sendRequest = (
+      method: string,
+      params?: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> => {
+      const id = nextId++;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`Timed out waiting for MCP response to ${method} (id=${id}). stderr=${stderrBuf}`));
+        }, 10_000);
+        pending.set(id, (resp) => {
+          clearTimeout(timer);
+          resolve(resp);
+        });
+        child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+      });
+    };
+
+    const parseToolPayload = (resp: Record<string, unknown>): Record<string, unknown> => {
+      expect(resp.jsonrpc).toBe('2.0');
+      expect(resp.error).toBeUndefined();
+      const result = resp.result as { isError?: boolean; content: Array<{ text: string }> };
+      expect(result.isError).toBeUndefined();
+      return JSON.parse(result.content[0]!.text) as Record<string, unknown>;
+    };
+
+    try {
+      // 1. initialize
+      const initResp = await sendRequest('initialize', {
+        protocolVersion: '2024-11-05',
+        capabilities: {},
+        clientInfo: { name: 'relay-swarm-smoke', version: '1.0.0' },
+      });
+      expect((initResp.result as { serverInfo: { name: string } }).serverInfo.name).toBe('relay-swarm');
+
+      // 2. notifications/initialized (notification: no response expected)
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+
+      // 3. tools/list
+      const listResp = await sendRequest('tools/list');
+      const tools = (listResp.result as { tools: Array<{ name: string }> }).tools.map((t) => t.name);
+      expect(tools.sort()).toEqual([
+        'relay_commit_leg',
+        'relay_configure',
+        'relay_get_logs',
+        'relay_init',
+        'relay_next_leg_spec',
+        'relay_status',
+        'relay_stop',
+      ]);
+
+      // 4. relay_init
+      const evalCommand =
+        'node -e "const fs=require(\'fs\'); const v=fs.readFileSync(\'score.txt\',\'utf8\').trim(); console.log(JSON.stringify({score:Number(v)}));"';
+      const relayInit = parseToolPayload(
+        await sendRequest('tools/call', {
+          name: 'relay_init',
+          arguments: {
+            dataDir,
+            seedDir,
+            initialScore: 10,
+            architectureTag: 'baseline',
+            config: {
+              evalCommand,
+              artifactPaths: ['score.txt'],
+              direction: 'max',
+              concurrency: 2,
+              allow_peer_chat: false,
+              legBudgetUsd: 5,
+              globalBudgetUsd: 20,
+              maxTotalLegs: 5,
+            },
+          },
+        }),
+      );
+      expect(relayInit.initialized).toBe(true);
+
+      // 5. relay_configure
+      const relayCfg = parseToolPayload(
+        await sendRequest('tools/call', {
+          name: 'relay_configure',
+          arguments: { backtrackProb: 0.1, topK: 4 },
+        }),
+      );
+      expect(relayCfg.updated).toBe(true);
+      expect((relayCfg.config as RelaySwarmConfig).topK).toBe(4);
+
+      // 6. relay_status (before leg)
+      const statusBefore = parseToolPayload(
+        await sendRequest('tools/call', { name: 'relay_status', arguments: {} }),
+      );
+      expect(statusBefore.bestScore).toBe(10);
+      expect(statusBefore.totalLegs).toBe(0);
+      expect(statusBefore.stopRequested).toBe(false);
+
+      // 7. relay_next_leg_spec
+      const legSpec = parseToolPayload(
+        await sendRequest('tools/call', { name: 'relay_next_leg_spec', arguments: { workerId: 1 } }),
+      );
+      const legId = legSpec.legId as string;
+      const workspaceDir = legSpec.workspaceDir as string;
+      expect(fs.existsSync(workspaceDir)).toBe(true);
+      expect(legSpec.peerMessages).toEqual([]);
+
+      // Simulate worker improving score in clean workspace
+      fs.writeFileSync(path.join(workspaceDir, 'score.txt'), '42.5', 'utf8');
+
+      // 8. relay_commit_leg
+      const commitPayload = parseToolPayload(
+        await sendRequest('tools/call', {
+          name: 'relay_commit_leg',
+          arguments: { legId, costUsd: 1.25, architectureTag: 'improved-v1' },
+        }),
+      );
+      const entry = commitPayload.entry as LegLogEntry;
+      expect(entry.improved).toBe(true);
+      expect(entry.finalScore).toBe(42.5);
+      expect(entry.diffSummary).toContain('modified: [score.txt]');
+      expect(commitPayload.publishedArtifact).not.toBeNull();
+      // Workspace must be wiped after commit
+      expect(fs.existsSync(workspaceDir)).toBe(false);
+
+      // 9. relay_get_logs
+      const logsPayload = parseToolPayload(
+        await sendRequest('tools/call', { name: 'relay_get_logs', arguments: { limit: 10 } }),
+      );
+      const summary = logsPayload.summary as { totalLegs: number; improvedLegs: number; bestScore: number };
+      expect(summary.totalLegs).toBe(1);
+      expect(summary.improvedLegs).toBe(1);
+      expect(summary.bestScore).toBe(42.5);
+
+      // 10. relay_stop writes stop.flag, status reports stopRequested: true, next_leg_spec rejects
+      const stopPayload = parseToolPayload(
+        await sendRequest('tools/call', {
+          name: 'relay_stop',
+          arguments: { reason: 'operator_halt' },
+        }),
+      );
+      expect(stopPayload.stopped).toBe(true);
+      expect(fs.existsSync(path.join(dataDir, 'stop.flag'))).toBe(true);
+
+      const statusStopped = parseToolPayload(
+        await sendRequest('tools/call', { name: 'relay_status', arguments: {} }),
+      );
+      expect(statusStopped.stopRequested).toBe(true);
+
+      const rejectedLegResp = await sendRequest('tools/call', {
+        name: 'relay_next_leg_spec',
+        arguments: { workerId: 2 },
+      });
+      expect((rejectedLegResp.result as { isError?: boolean }).isError).toBe(true);
+
+      // 11. relay_init clears stop.flag
+      const reInit = parseToolPayload(
+        await sendRequest('tools/call', {
+          name: 'relay_init',
+          arguments: { dataDir },
+        }),
+      );
+      expect(reInit.initialized).toBe(true);
+      expect(fs.existsSync(path.join(dataDir, 'stop.flag'))).toBe(false);
+      const statusCleared = parseToolPayload(
+        await sendRequest('tools/call', { name: 'relay_status', arguments: {} }),
+      );
+      expect(statusCleared.stopRequested).toBe(false);
+
+      // Strictly JSON-RPC on stdout
+      expect(nonJsonLines).toEqual([]);
+    } finally {
+      rl.close();
+      child.stdin.end();
+      const exitCode = await new Promise<number | null>((resolve) => {
+        const timer = setTimeout(() => {
+          child.kill('SIGTERM');
+          resolve(null);
+        }, 3000);
+        child.on('close', (code) => {
+          clearTimeout(timer);
+          resolve(code);
+        });
+      });
+      // Restore snapshot permissions so afterEach can remove dataDir cleanly
+      forceCleanupDir(dataDir);
+      expect(exitCode).toBe(0);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Round 2 Additions: diffSummary, requestStop, ModelStallJudge, run-mcp.sh guard
+// ---------------------------------------------------------------------------
+describe('Round 2 Additions', () => {
+  test('RelaySwarmScheduler populates LegLogEntry.diffSummary accurately', async () => {
+    const dataDir = createTempDir('rs-diff-sum-');
+    const store = registerStoreForCleanup(
+      new ArtifactStore(path.join(dataDir, 'store'), 'max', 3, 99),
+    );
+    const logger = new RelayLogger(dataDir);
+    const scheduler = new RelaySwarmScheduler(
+      {
+        evalCommand:
+          'node -e "const fs=require(\'fs\'); console.log(JSON.stringify({score:Number(fs.readFileSync(\'score.txt\',\'utf8\').trim())}));"',
+        artifactPaths: ['score.txt'],
+        direction: 'max',
+        concurrency: 1,
+        backtrackProb: 0,
+        legTimeoutMs: 10_000,
+        legBudgetUsd: 5,
+        globalBudgetUsd: 20,
+        maxTotalLegs: 3,
+        dataDir,
+      },
+      store,
+      logger,
+    );
+
+    const leg0 = await scheduler.runSingleLeg(0, async (ctx) => {
+      fs.writeFileSync(path.join(ctx.workspaceDir, 'score.txt'), '10\n', 'utf8');
+      return { costUsd: 0.5 };
+    });
+    expect(leg0.diffSummary).toContain('added: [score.txt]');
+
+    const leg1 = await scheduler.runSingleLeg(0, async (ctx) => {
+      fs.writeFileSync(path.join(ctx.workspaceDir, 'score.txt'), '25\n', 'utf8');
+      return { costUsd: 0.5 };
+    });
+    expect(leg1.diffSummary).toContain('modified: [score.txt]');
+
+    const leg2 = await scheduler.runSingleLeg(0, async () => {
+      return { costUsd: 0.5 };
+    });
+    expect(leg2.diffSummary).toBe('no changes');
+  });
+
+  test('requestStop / resetStop / isStopRequested abort active legs and return stoppedReason="stopped"', async () => {
+    const dataDir = createTempDir('rs-stop-');
+    const store = registerStoreForCleanup(
+      new ArtifactStore(path.join(dataDir, 'store'), 'max', 3, 42),
+    );
+    const logger = new RelayLogger(dataDir);
+    const scheduler = new RelaySwarmScheduler(
+      {
+        evalCommand: 'echo SCORE=1',
+        artifactPaths: ['score.txt'],
+        direction: 'max',
+        concurrency: 2,
+        legTimeoutMs: 10_000,
+        legBudgetUsd: 2,
+        globalBudgetUsd: 50,
+        maxTotalLegs: 20,
+        dataDir,
+      },
+      store,
+      logger,
+    );
+
+    expect(scheduler.isStopRequested()).toBe(false);
+
+    let sawAbort = false;
+    const runPromise = scheduler.runSwarm(async (ctx, signal) => {
+      fs.writeFileSync(path.join(ctx.workspaceDir, 'score.txt'), '1', 'utf8');
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 1500);
+        signal.addEventListener('abort', () => {
+          sawAbort = true;
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+      return { costUsd: 0.1 };
+    });
+
+    await new Promise((r) => setTimeout(r, 40));
+    scheduler.requestStop('test_halt');
+    expect(scheduler.isStopRequested()).toBe(true);
+
+    const result = await runPromise;
+    expect(result.stoppedReason).toBe('stopped');
+    expect(sawAbort).toBe(true);
+    expect(result.totalLegs).toBeLessThan(20);
+
+    // Zero leftover workspace dirs after abrupt stop
+    const workspacesRoot = path.join(dataDir, 'workspaces');
+    if (fs.existsSync(workspacesRoot)) {
+      expect(fs.readdirSync(workspacesRoot)).toEqual([]);
+    }
+
+    scheduler.resetStop();
+    expect(scheduler.isStopRequested()).toBe(false);
+  });
+
+  test('ModelStallJudge handles raw JSON, fenced JSON, malformed JSON fallback, and thrown error fallback', async () => {
+    const cfg: JudgeConfig = {
+      enabled: true,
+      minObservations: 3,
+      patienceSteps: 3,
+      minImprovementEpsilon: 0.01,
+      microTuneRatioThreshold: 0.75,
+    };
+    const stagnantObs: JudgeObservation[] = [
+      { step: 0, score: 1.0, diffLines: 1, isStructuralChange: false, actionSummary: 'tweak 1' },
+      { step: 1, score: 1.0, diffLines: 1, isStructuralChange: false, actionSummary: 'tweak 2' },
+      { step: 2, score: 1.0, diffLines: 1, isStructuralChange: false, actionSummary: 'tweak 3' },
+    ];
+
+    // Raw JSON
+    const rawJudge = new ModelStallJudge(async () =>
+      JSON.stringify({ verdict: 'stall_plateau', reason: 'flat score', confidence: 0.92 }),
+    );
+    const rawRes = await rawJudge.evaluate(stagnantObs, cfg, 'max');
+    expect(rawRes.verdict).toBe('stall_plateau');
+    expect(rawRes.shouldWipe).toBe(true);
+    expect(rawRes.confidence).toBe(0.92);
+
+    // Fenced JSON
+    const fencedJudge = new ModelStallJudge(
+      async () => '```json\n{"verdict":"continue","reason":"still exploring","confidence":0.6}\n```',
+    );
+    const fencedRes = await fencedJudge.evaluate(stagnantObs, cfg, 'max');
+    expect(fencedRes.verdict).toBe('continue');
+    expect(fencedRes.shouldWipe).toBe(false);
+
+    // Malformed JSON -> fallback to HeuristicStallJudge
+    const badJsonJudge = new ModelStallJudge(async () => 'not valid json at all');
+    const badJsonRes = await badJsonJudge.evaluate(stagnantObs, cfg, 'max');
+    expect(badJsonRes.verdict).toBe('stall_micro_tuning');
+    expect(badJsonRes.shouldWipe).toBe(true);
+
+    // Thrown exception -> fallback to HeuristicStallJudge
+    const throwingJudge = new ModelStallJudge(async () => {
+      throw new Error('upstream timeout');
+    });
+    const thrownRes = await throwingJudge.evaluate(stagnantObs, cfg, 'max');
+    expect(thrownRes.verdict).toBe('stall_micro_tuning');
+    expect(thrownRes.shouldWipe).toBe(true);
+  });
+
+  test('scripts/run-mcp.sh Node fallback version guard rejects Node 18.20.4 with actionable stderr', () => {
+    const mockDir = createTempDir('rs-run-mcp-guard-');
+    const mockBin = path.join(mockDir, 'bin');
+    fs.mkdirSync(mockBin, { recursive: true });
+
+    // Create a fake `node` binary reporting 18.20.4
+    const fakeNode = path.join(mockBin, 'node');
+    fs.writeFileSync(fakeNode, '#!/usr/bin/env bash\necho "18.20.4"\n', 'utf8');
+    fs.chmodSync(fakeNode, 0o755);
+
+    // Copy scripts/run-mcp.sh into temp dir and disable the /usr/local/bun/bin/bun shortcut
+    // so the exact Node version-check branch executes on this host.
+    const origScript = fs.readFileSync(RUN_MCP_SH, 'utf8');
+    const patchedScript = origScript.replaceAll('/usr/local/bun/bin/bun', '/nonexistent/bun');
+    const scriptCopy = path.join(mockDir, 'run-mcp.sh');
+    fs.writeFileSync(scriptCopy, patchedScript, 'utf8');
+    fs.chmodSync(scriptCopy, 0o755);
+
+    const res = Bun.spawnSync(['bash', scriptCopy], {
+      env: {
+        PATH: `${mockBin}:/usr/bin:/bin`,
+        HOME: mockDir,
+      },
+      stdout: 'pipe',
+      stderr: 'pipe',
+    });
+
+    const stderrText = new TextDecoder().decode(res.stderr);
+    expect(res.exitCode).toBe(1);
+    expect(stderrText).toContain('18.20.4');
+    expect(stderrText).toContain('too old');
+    expect(stderrText).toContain('22.6');
+  });
+});

@@ -1,0 +1,440 @@
+import { createHash, randomBytes } from 'node:crypto';
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, isAbsolute, join, normalize, relative, resolve } from 'node:path';
+import type { ArtifactSnapshot, OptimizationDirection } from './types.ts';
+import { isBetterScore } from './types.ts';
+
+const POOL_INDEX_FILENAME = 'pool.json';
+const SNAPSHOTS_DIRNAME = 'snapshots';
+
+const FORBIDDEN_PATH_SEGMENTS = new Set([
+  '.git',
+  'node_modules',
+  '__pycache__',
+  '.pytest_cache',
+  '.mypy_cache',
+  '.ruff_cache',
+  '.cache',
+  '.venv',
+  'venv',
+]);
+
+interface PoolIndex {
+  direction: OptimizationDirection;
+  topK: number;
+  bestArtifactId: string | null;
+  topKIds: string[];
+  history: ArtifactSnapshot[];
+}
+
+function sha256File(filePath: string): string {
+  const hash = createHash('sha256');
+  hash.update(readFileSync(filePath));
+  return hash.digest('hex');
+}
+
+function safeChmod(targetPath: string, mode: number): void {
+  try {
+    chmodSync(targetPath, mode);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code !== 'EPERM' && code !== 'EROFS' && code !== 'ENOTSUP') {
+      throw err;
+    }
+  }
+}
+
+function makeTreeWritable(rootDir: string): void {
+  if (!existsSync(rootDir)) return;
+  const stat = lstatSync(rootDir);
+  if (stat.isDirectory()) {
+    safeChmod(rootDir, 0o755);
+    for (const entry of readdirSync(rootDir)) {
+      makeTreeWritable(join(rootDir, entry));
+    }
+  } else if (stat.isFile()) {
+    safeChmod(rootDir, 0o644);
+  }
+}
+
+function makeTreeReadOnly(rootDir: string): void {
+  if (!existsSync(rootDir)) return;
+  const stat = lstatSync(rootDir);
+  if (stat.isDirectory()) {
+    for (const entry of readdirSync(rootDir)) {
+      makeTreeReadOnly(join(rootDir, entry));
+    }
+    safeChmod(rootDir, 0o555);
+  } else if (stat.isFile()) {
+    safeChmod(rootDir, 0o444);
+  }
+}
+
+function atomicWriteJson(filePath: string, value: unknown): void {
+  const dir = dirname(filePath);
+  mkdirSync(dir, { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
+  writeFileSync(tmpPath, JSON.stringify(value, null, 2) + '\n', 'utf8');
+  renameSync(tmpPath, filePath);
+}
+
+/** Deterministic Mulberry32 PRNG when a seed is supplied. */
+function createSeededRng(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function normalizeArtifactRelPath(rawPath: string): string {
+  if (typeof rawPath !== 'string' || rawPath.trim() === '') {
+    throw new Error('Artifact path must be a non-empty string');
+  }
+  if (isAbsolute(rawPath)) {
+    throw new Error(`Artifact path must be relative, got absolute path: ${rawPath}`);
+  }
+  const normalized = normalize(rawPath).replace(/\\/g, '/');
+  if (normalized === '.' || normalized === '..' || normalized.startsWith('../')) {
+    throw new Error(`Artifact path escapes source directory: ${rawPath}`);
+  }
+  return normalized;
+}
+
+function hasForbiddenSegment(relPath: string): string | null {
+  const segments = relPath.split('/');
+  for (const seg of segments) {
+    if (FORBIDDEN_PATH_SEGMENTS.has(seg)) {
+      return seg;
+    }
+  }
+  return null;
+}
+
+function collectFilesRecursively(
+  sourceRoot: string,
+  relDir: string,
+  out: string[],
+  allowExplicitForbidden: boolean,
+): void {
+  const absDir = resolve(sourceRoot, relDir);
+  for (const entry of readdirSync(absDir)) {
+    const childRel = `${relDir}/${entry}`;
+    if (!allowExplicitForbidden && FORBIDDEN_PATH_SEGMENTS.has(entry)) {
+      continue;
+    }
+    const childAbs = resolve(sourceRoot, childRel);
+    const stat = lstatSync(childAbs);
+    if (stat.isDirectory()) {
+      collectFilesRecursively(sourceRoot, childRel, out, allowExplicitForbidden);
+    } else if (stat.isFile()) {
+      out.push(childRel);
+    }
+  }
+}
+
+export class ArtifactStore {
+  private readonly storeDir: string;
+  private readonly snapshotsDir: string;
+  private readonly poolPath: string;
+  private readonly direction: OptimizationDirection;
+  private readonly topK: number;
+  private readonly defaultRng: () => number;
+
+  private bestArtifactId: string | null = null;
+  private topKIds: string[] = [];
+  private history: ArtifactSnapshot[] = [];
+
+  constructor(
+    storeDir: string,
+    direction: OptimizationDirection,
+    topK = 5,
+    seed?: number,
+  ) {
+    if (direction !== 'min' && direction !== 'max') {
+      throw new Error(`Invalid optimization direction: ${String(direction)}`);
+    }
+    if (!Number.isInteger(topK) || topK < 1) {
+      throw new Error(`topK must be an integer >= 1, got ${String(topK)}`);
+    }
+
+    this.storeDir = resolve(storeDir);
+    this.snapshotsDir = join(this.storeDir, SNAPSHOTS_DIRNAME);
+    this.poolPath = join(this.storeDir, POOL_INDEX_FILENAME);
+    this.direction = direction;
+    this.topK = topK;
+    this.defaultRng = seed !== undefined ? createSeededRng(seed) : Math.random;
+
+    mkdirSync(this.snapshotsDir, { recursive: true });
+    if (existsSync(this.poolPath)) {
+      this.reload();
+    }
+  }
+
+  /**
+   * Publishes a clean, immutable snapshot of ONLY `artifactPaths` from
+   * `sourceDir`. Refuses caches, `.git`, and `node_modules` unless explicitly
+   * named in `artifactPaths`.
+   */
+  publish(params: {
+    legId: string;
+    workerId: number;
+    parentArtifactId: string | null;
+    score: number;
+    sourceDir: string;
+    artifactPaths: string[];
+    architectureTag?: string;
+  }): ArtifactSnapshot {
+    if (!Number.isFinite(params.score)) {
+      throw new Error(`Cannot publish non-finite score: ${String(params.score)}`);
+    }
+    if (!params.legId || typeof params.legId !== 'string') {
+      throw new Error('legId must be a non-empty string');
+    }
+    if (!Array.isArray(params.artifactPaths) || params.artifactPaths.length === 0) {
+      throw new Error('artifactPaths must be a non-empty array');
+    }
+
+    const absSourceDir = resolve(params.sourceDir);
+    if (!existsSync(absSourceDir)) {
+      throw new Error(`sourceDir does not exist: ${absSourceDir}`);
+    }
+
+    const resolvedFiles = new Set<string>();
+    for (const rawEntry of params.artifactPaths) {
+      const rel = normalizeArtifactRelPath(rawEntry);
+      const abs = resolve(absSourceDir, rel);
+      const relCheck = relative(absSourceDir, abs);
+      if (relCheck.startsWith('..') || isAbsolute(relCheck)) {
+        throw new Error(`Artifact path escapes sourceDir: ${rawEntry}`);
+      }
+      if (!existsSync(abs)) {
+        throw new Error(`Artifact path not found in sourceDir: ${rel}`);
+      }
+      const stat = lstatSync(abs);
+      if (stat.isFile()) {
+        resolvedFiles.add(rel);
+      } else if (stat.isDirectory()) {
+        const allowExplicitForbidden = hasForbiddenSegment(rel) !== null;
+        const collected: string[] = [];
+        collectFilesRecursively(absSourceDir, rel, collected, allowExplicitForbidden);
+        for (const f of collected) resolvedFiles.add(f);
+      } else {
+        throw new Error(`Unsupported artifact entry type (not file/dir): ${rel}`);
+      }
+    }
+
+    const orderedPaths = [...resolvedFiles].sort();
+    if (orderedPaths.length === 0) {
+      throw new Error('No files matched artifactPaths to publish');
+    }
+
+    const id = `art-${Date.now()}-${randomBytes(4).toString('hex')}`;
+    const snapshotDir = join(this.snapshotsDir, id);
+    mkdirSync(snapshotDir, { recursive: true });
+
+    const fileHashes: Record<string, string> = {};
+    for (const relPath of orderedPaths) {
+      const srcFile = resolve(absSourceDir, relPath);
+      const dstFile = resolve(snapshotDir, relPath);
+      mkdirSync(dirname(dstFile), { recursive: true });
+      copyFileSync(srcFile, dstFile);
+      fileHashes[relPath] = sha256File(dstFile);
+    }
+
+    makeTreeReadOnly(snapshotDir);
+
+    const snapshot: ArtifactSnapshot = {
+      id,
+      legId: params.legId,
+      workerId: params.workerId,
+      parentArtifactId: params.parentArtifactId,
+      score: params.score,
+      createdAt: new Date().toISOString(),
+      artifactPaths: orderedPaths,
+      fileHashes,
+      snapshotDir,
+      ...(params.architectureTag !== undefined
+        ? { architectureTag: params.architectureTag }
+        : {}),
+    };
+
+    this.history.push(snapshot);
+    this.recomputeIndex();
+    this.persistIndex();
+    return snapshot;
+  }
+
+  getBest(): ArtifactSnapshot | null {
+    if (!this.bestArtifactId) return null;
+    return this.history.find((s) => s.id === this.bestArtifactId) ?? null;
+  }
+
+  getTopK(k?: number): ArtifactSnapshot[] {
+    const limit = k ?? this.topK;
+    if (!Number.isInteger(limit) || limit < 1) return [];
+    const sorted = this.sortedHistory();
+    return sorted.slice(0, limit);
+  }
+
+  /**
+   * With probability `1 - backtrackProb`, selects the global best snapshot.
+   * With probability `backtrackProb`, samples a non-best historical snapshot
+   * from Top-K (falling back to full history if Top-K has only 1 entry) to
+   * prevent plasticity decay and premature lock-in.
+   */
+  sampleForNextLeg(
+    backtrackProb: number,
+    rng?: () => number,
+  ): { snapshot: ArtifactSnapshot | null; backtracked: boolean } {
+    const best = this.getBest();
+    if (!best) {
+      return { snapshot: null, backtracked: false };
+    }
+    const clampedProb = Math.min(1, Math.max(0, backtrackProb));
+    const roll = (rng ?? this.defaultRng)();
+
+    if (roll >= clampedProb) {
+      return { snapshot: best, backtracked: false };
+    }
+
+    const topKCandidates = this.getTopK(this.topK).filter((s) => s.id !== best.id);
+    const pool =
+      topKCandidates.length > 0
+        ? topKCandidates
+        : this.history.filter((s) => s.id !== best.id);
+
+    if (pool.length === 0) {
+      return { snapshot: best, backtracked: false };
+    }
+
+    const idx = Math.floor((rng ?? this.defaultRng)() * pool.length) % pool.length;
+    const chosen = pool[idx] ?? best;
+    return { snapshot: chosen, backtracked: chosen.id !== best.id };
+  }
+
+  /**
+   * Wipes `targetWorkspaceDir` completely and materializes ONLY the clean
+   * files of `snapshot` with writable (`0o644`) permissions, verifying SHA-256
+   * integrity before and after copy.
+   */
+  materializeCleanWorkspace(
+    snapshot: ArtifactSnapshot | null,
+    targetWorkspaceDir: string,
+  ): void {
+    const absTarget = resolve(targetWorkspaceDir);
+    if (existsSync(absTarget)) {
+      makeTreeWritable(absTarget);
+      for (const entry of readdirSync(absTarget)) {
+        rmSync(join(absTarget, entry), { recursive: true, force: true });
+      }
+    } else {
+      mkdirSync(absTarget, { recursive: true });
+    }
+
+    if (!snapshot) return;
+
+    if (!this.verifyIntegrity(snapshot)) {
+      throw new Error(
+        `Artifact integrity check failed before materialization: ${snapshot.id}`,
+      );
+    }
+
+    for (const relPath of snapshot.artifactPaths) {
+      const srcFile = resolve(snapshot.snapshotDir, relPath);
+      const dstFile = resolve(absTarget, relPath);
+      mkdirSync(dirname(dstFile), { recursive: true });
+      copyFileSync(srcFile, dstFile);
+      safeChmod(dstFile, 0o644);
+
+      const expectedHash = snapshot.fileHashes[relPath];
+      const actualHash = sha256File(dstFile);
+      if (actualHash !== expectedHash) {
+        throw new Error(
+          `SHA-256 mismatch after materializing ${relPath} for snapshot ${snapshot.id}`,
+        );
+      }
+    }
+  }
+
+  /**
+   * Verifies that every file listed in `snapshot` exists inside
+   * `snapshot.snapshotDir` and matches its recorded SHA-256 hash.
+   */
+  verifyIntegrity(snapshot: ArtifactSnapshot): boolean {
+    if (!snapshot || !existsSync(snapshot.snapshotDir)) return false;
+    for (const relPath of snapshot.artifactPaths) {
+      const expectedHash = snapshot.fileHashes[relPath];
+      if (!expectedHash) return false;
+      const filePath = resolve(snapshot.snapshotDir, relPath);
+      if (!existsSync(filePath)) return false;
+      try {
+        if (!lstatSync(filePath).isFile()) return false;
+        if (sha256File(filePath) !== expectedHash) return false;
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /** Reloads persisted `pool.json` and recomputes best/Top-K consistency. */
+  reload(): void {
+    if (!existsSync(this.poolPath)) {
+      this.history = [];
+      this.bestArtifactId = null;
+      this.topKIds = [];
+      return;
+    }
+    const raw = readFileSync(this.poolPath, 'utf8');
+    const parsed = JSON.parse(raw) as PoolIndex;
+    if (!parsed || !Array.isArray(parsed.history)) {
+      throw new Error(`Corrupt pool index at ${this.poolPath}`);
+    }
+    this.history = parsed.history;
+    this.recomputeIndex();
+  }
+
+  /** Restores writable permissions across snapshots for safe store teardown. */
+  makeWritableForCleanup(): void {
+    makeTreeWritable(this.snapshotsDir);
+  }
+
+  private sortedHistory(): ArtifactSnapshot[] {
+    return [...this.history].sort((a, b) => {
+      if (isBetterScore(a.score, b.score, this.direction)) return -1;
+      if (isBetterScore(b.score, a.score, this.direction)) return 1;
+      return a.createdAt.localeCompare(b.createdAt);
+    });
+  }
+
+  private recomputeIndex(): void {
+    const sorted = this.sortedHistory();
+    this.bestArtifactId = sorted[0]?.id ?? null;
+    this.topKIds = sorted.slice(0, this.topK).map((s) => s.id);
+  }
+
+  private persistIndex(): void {
+    const index: PoolIndex = {
+      direction: this.direction,
+      topK: this.topK,
+      bestArtifactId: this.bestArtifactId,
+      topKIds: this.topKIds,
+      history: this.history,
+    };
+    atomicWriteJson(this.poolPath, index);
+  }
+}
