@@ -1,0 +1,14 @@
+description = "Inspect relay-swarm status, recent logs, best score, and scaling metrics"
+prompt = """
+Inspect the current `relay-swarm` run without modifying any store or active-leg files.
+
+Optional filter/focus: {{args}}
+
+1. Call `relay_status` to retrieve current run state, best verified score, active legs, and configuration.
+2. Call `relay_get_logs` to inspect recent leg outcomes, diff summaries, and judge verdicts (`continue`, `stall_micro_tuning`, `stall_plateau`, or `failed`).
+3. Render a compact progress board showing:
+   - Run state, optimization direction, baseline vs. best verified score (and delta)
+   - Active and recent legs with status, score, structural vs. micro-tuning classification, and judge verdict
+   - Any scaling or stall observations relevant to the next step
+   - Note that `<dataDir>/store/snapshots/`, `<dataDir>/store/pool.json(.bak)`, and `<dataDir>/active-legs*.json` remain untouched.
+"""

@@ -1,0 +1,11 @@
+description = "Export the Swarm/Hive visual dashboard HTML via relay_panel"
+prompt = """
+Generate the standalone visual Swarm/Hive dashboard HTML (蜂群/蜂巢面板) for the current `relay-swarm` run.
+
+Optional arguments (e.g. output path or demo flag): {{args}}
+
+1. Call the `relay_panel` MCP tool (defaulting to `<dataDir>/logs/relay-panel.html` unless the arguments specify a path or option).
+2. Report the exact HTML file path written and a concise summary of the snapshot displayed (run status, best score, leg count).
+3. Also mention the live SSE server CLI for real-time updates:
+   `bun run ./scripts/open-panel.ts --data-dir <dir>`
+"""

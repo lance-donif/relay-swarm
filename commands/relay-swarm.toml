@@ -1,0 +1,15 @@
+description = "Run an isolated, clean-artifact multi-agent relay optimization swarm"
+prompt = """
+Run an isolated, clean-artifact relay optimization swarm for the following task:
+
+{{args}}
+
+Follow the zero-ceremony workflow using the `relay_swarm` MCP tools:
+1. Inspect the repository/workspace to infer target artifact path(s), deterministic evaluation command, and optimization direction (`min`/`max`). Only ask a clarifying question if an objective evaluation command cannot be inferred.
+2. Call `relay_init` to record the baseline score and initialize the clean read-only store.
+3. Call `relay_configure` only if defaults need tuning. Keep `allow_peer_chat: false`.
+4. Loop with `relay_next_leg_spec` -> edit only inside the assigned scratch workspace (fresh clean-code-only leg; no prior transcripts or failed scratch files) -> `relay_commit_leg`.
+5. Keep `<dataDir>/store/snapshots/` and `<dataDir>/store/pool.json(.bak)` strictly read-only, and never edit `<dataDir>/active-legs*.json` directly.
+6. Monitor progress with `relay_status` / `relay_get_logs`. When the target is met, budget is exhausted, or consecutive plateaus occur, call `relay_stop`.
+7. Finish with `relay_report` summarizing baseline vs. best verified score, promoted structural wins, stalls/failures, and the clean artifact path.
+"""

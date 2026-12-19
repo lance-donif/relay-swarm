@@ -28,6 +28,7 @@ export type EntrypointKind =
   | 'codex-manifest'
   | 'codex-mcp'
   | 'codex-hook'
+  | 'gemini-manifest'
   | 'public-export'
   | 'cli'
   | 'verify-script';
@@ -418,6 +419,8 @@ function normalizeManifestPathCandidate(raw: string): string | null {
 
   // Replace known env placeholders
   value = value
+    .replace(/\$\{extensionPath\}(?:\$\{\/\}|[/\\])?/g, '')
+    .replace(/\$\{\/\}/g, '/')
     .replace(/\$\{PLUGIN_ROOT\}[/\\]?/g, '')
     .replace(/%PLUGIN_ROOT%[/\\]?/g, '')
     .replace(/\\/g, '/');
@@ -545,6 +548,7 @@ function discoverEntrypoints(repoRoot: string): Entrypoint[] {
   const candidates: Entrypoint[] = [
     { file: 'plugin.json', kind: 'agy-manifest', reason: 'Agy plugin manifest' },
     { file: 'mcp_config.json', kind: 'agy-mcp', reason: 'Agy MCP server config' },
+    { file: 'gemini-extension.json', kind: 'gemini-manifest', reason: 'Gemini CLI extension manifest' },
     { file: '.codex-plugin/plugin.json', kind: 'codex-manifest', reason: 'Codex plugin manifest (read-only trace)' },
     { file: '.mcp.json', kind: 'codex-mcp', reason: 'Codex MCP server config (read-only trace)' },
     { file: 'hooks/hooks.json', kind: 'codex-hook', reason: 'Codex lifecycle hooks config (read-only trace)' },

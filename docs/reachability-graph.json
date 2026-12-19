@@ -12,6 +12,11 @@
       "reason": "Codex MCP server config (read-only trace)"
     },
     {
+      "file": "gemini-extension.json",
+      "kind": "gemini-manifest",
+      "reason": "Gemini CLI extension manifest"
+    },
+    {
       "file": "hooks/hooks.json",
       "kind": "codex-hook",
       "reason": "Codex lifecycle hooks config (read-only trace)"
@@ -68,9 +73,9 @@
     }
   ],
   "summary": {
-    "entrypointCount": 13,
-    "reachableCount": 39,
-    "edgeCount": 69,
+    "entrypointCount": 14,
+    "reachableCount": 41,
+    "edgeCount": 71,
     "brokenEdgeCount": 0,
     "cycleCount": 0,
     "src": {
@@ -84,12 +89,13 @@
       "unreachable": []
     },
     "tests": {
-      "total": 5,
+      "total": 6,
       "reachable": 1,
       "unreachable": [
         "tests/codex-hooks.test.ts",
         "tests/codex-plugin.test.ts",
         "tests/dashboard.test.ts",
+        "tests/gemini-extension.test.ts",
         "tests/relay-swarm.test.ts"
       ]
     }
@@ -114,6 +120,17 @@
       "entrypointKind": "codex-mcp",
       "inDegree": 1,
       "outDegree": 1
+    },
+    "CONTEXT.md": {
+      "file": "CONTEXT.md",
+      "depth": 1,
+      "shortestPath": [
+        "gemini-extension.json",
+        "CONTEXT.md"
+      ],
+      "entrypointKind": "gemini-manifest",
+      "inDegree": 1,
+      "outDegree": 0
     },
     "agents/relay-worker.md": {
       "file": "agents/relay-worker.md",
@@ -158,6 +175,16 @@
       "entrypointKind": "verify-script",
       "inDegree": 1,
       "outDegree": 0
+    },
+    "gemini-extension.json": {
+      "file": "gemini-extension.json",
+      "depth": 0,
+      "shortestPath": [
+        "gemini-extension.json"
+      ],
+      "entrypointKind": "gemini-manifest",
+      "inDegree": 0,
+      "outDegree": 2
     },
     "hooks/hooks.json": {
       "file": "hooks/hooks.json",
@@ -279,11 +306,11 @@
       "file": "scripts/run-mcp.sh",
       "depth": 1,
       "shortestPath": [
-        "mcp_config.json",
+        "gemini-extension.json",
         "scripts/run-mcp.sh"
       ],
-      "entrypointKind": "agy-mcp",
-      "inDegree": 1,
+      "entrypointKind": "gemini-manifest",
+      "inDegree": 2,
       "outDegree": 1
     },
     "scripts/verify-dynamic.ts": {
@@ -549,6 +576,18 @@
       "to": "scripts/codex-mcp.mjs",
       "kind": "manifest-ref",
       "specifier": "./scripts/codex-mcp.mjs"
+    },
+    {
+      "from": "gemini-extension.json",
+      "to": "CONTEXT.md",
+      "kind": "manifest-ref",
+      "specifier": "CONTEXT.md"
+    },
+    {
+      "from": "gemini-extension.json",
+      "to": "scripts/run-mcp.sh",
+      "kind": "manifest-ref",
+      "specifier": "${extensionPath}${/}scripts${/}run-mcp.sh"
     },
     {
       "from": "hooks/hooks.json",

@@ -1,0 +1,23 @@
+{
+  "name": "relay-swarm",
+  "version": "0.1.0",
+  "description": "Run isolated, clean-artifact multi-agent relay swarms using Paradigm scaling laws, stall-judge termination, and reproducible evaluation gates.",
+  "contextFileName": "CONTEXT.md",
+  "mcpServers": {
+    "relay_swarm": {
+      "command": "bash",
+      "args": [
+        "${extensionPath}${/}scripts${/}run-mcp.sh"
+      ],
+      "cwd": "${extensionPath}"
+    }
+  },
+  "settings": [
+    {
+      "name": "Relay Swarm Data Directory",
+      "description": "Optional directory for relay-swarm persistent state (artifact store, snapshots, logs, and active-leg records). Defaults to ~/.relay-swarm when unset.",
+      "envVar": "RELAY_SWARM_DATA_DIR",
+      "sensitive": false
+    }
+  ]
+}

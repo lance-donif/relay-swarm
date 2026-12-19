@@ -1,0 +1,10 @@
+description = "Safely stop the active relay-swarm run and report the best verified artifact"
+prompt = """
+Safely stop the active `relay-swarm` optimization run.
+
+Stop reason: {{args}}
+
+1. Call `relay_stop` with the reason above (use `"user requested stop"` if no reason was provided). This writes `<dataDir>/stop.flag` so active legs exit cleanly.
+2. Call `relay_status` (and `relay_report` if available for the run) to confirm no unverified edits were promoted and summarize the best verified score, clean artifact path, legs completed, and any aborted/failed legs.
+3. Never delete or manually edit `<dataDir>/store/snapshots/`, `<dataDir>/store/pool.json(.bak)`, or `<dataDir>/active-legs*.json`.
+"""
