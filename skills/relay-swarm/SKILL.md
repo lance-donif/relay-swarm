@@ -21,6 +21,7 @@ Do **not** ask the user to run `init`, `config`, or `status` subcommands manuall
 
 Optional convenience phrases (never required):
 - `/relay-swarm board` or natural phrases like `"show progress"` / `"看进度"` — call `relay_status` (and `relay_get_logs` if detailed telemetry helps) and render a compact progress board.
+- `/relay-swarm panel` or natural phrases like `"show panel"` / `"打开面板"` — call `relay_panel` to write a standalone Swarm/Hive visual dashboard HTML file (default `<dataDir>/logs/relay-panel.html`), or suggest `bun run ./scripts/open-panel.ts --data-dir <dir>` for the live SSE view.
 - `"stop"` / `"停下来"` — call `relay_stop` with a brief `reason`, wait for active legs to exit cleanly, and report the best verified artifact.
 
 ## Internal Agent-Driven Execution Loop

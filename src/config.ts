@@ -16,6 +16,8 @@ export const DEFAULT_JUDGE_CONFIG: JudgeConfig = {
   microTuneRatioThreshold: 0.75,
 };
 
+export const MAX_SPAWN_HOLD_MS = 300_000;
+
 export const DEFAULT_CONFIG: RelaySwarmConfig = {
   evalCommand: '',
   artifactPaths: [],
@@ -25,6 +27,7 @@ export const DEFAULT_CONFIG: RelaySwarmConfig = {
   backtrackProb: 0.15,
   topK: 5,
   legTimeoutMs: 120_000,
+  spawnHoldMs: 0,
   legBudgetUsd: 10,
   globalBudgetUsd: 100,
   maxTotalLegs: 20,
@@ -49,6 +52,9 @@ function mergeConfig(
     },
   };
 
+  if (patch.spawnHoldMs === undefined) {
+    merged.spawnHoldMs = base.spawnHoldMs;
+  }
   if (patch.theoreticalOptimum === undefined && base.theoreticalOptimum === undefined) {
     delete merged.theoreticalOptimum;
   }
@@ -117,6 +123,18 @@ export function validateConfig(config: RelaySwarmConfig): void {
   ) {
     errors.push(
       `legTimeoutMs must be a finite positive number, got ${String(config.legTimeoutMs)}`,
+    );
+  }
+
+  if (
+    config.spawnHoldMs !== undefined &&
+    (typeof config.spawnHoldMs !== 'number' ||
+      !Number.isFinite(config.spawnHoldMs) ||
+      config.spawnHoldMs < 0 ||
+      config.spawnHoldMs > MAX_SPAWN_HOLD_MS)
+  ) {
+    errors.push(
+      `spawnHoldMs must be a finite number in [0, ${MAX_SPAWN_HOLD_MS}] if provided, got ${String(config.spawnHoldMs)}`,
     );
   }
 

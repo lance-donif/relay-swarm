@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { LegLogEntry, OptimizationDirection } from "./types.ts";
+import { scoreDelta, type LegLogEntry, type OptimizationDirection } from "./types.ts";
 
 function splitLines(text: string): string[] {
   if (text.length === 0) return [];
@@ -112,6 +112,109 @@ export interface RelayLogSummary {
   bestScore: number | null;
 }
 
+export interface ScalingMetrics {
+  totalLegs: number;
+  improvedLegs: number;
+  wipedLegs: number;
+  tamperedLegs: number;
+  breakthroughRate: number;
+  wipeRate: number;
+  medianDurationMs: number;
+  totalCostUsd: number;
+  costPerImprovementUsd: number | null;
+  baselineScore: number | null;
+  bestScore: number | null;
+  totalDelta: number | null;
+}
+
+function computeMedian(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 1) {
+    return sorted[mid] ?? 0;
+  }
+  const low = sorted[mid - 1] ?? 0;
+  const high = sorted[mid] ?? 0;
+  return (low + high) / 2;
+}
+
+function computeScalingMetrics(
+  entries: LegLogEntry[],
+  direction: OptimizationDirection,
+): { metrics: ScalingMetrics; totalDurationMs: number } {
+  let improvedLegs = 0;
+  let wipedLegs = 0;
+  let tamperedLegs = 0;
+  let totalCostUsd = 0;
+  let totalDurationMs = 0;
+  const durations: number[] = [];
+  let bestScore: number | null = null;
+  let baselineScore: number | null = null;
+
+  const firstEntry = entries[0];
+  if (
+    firstEntry !== undefined &&
+    typeof firstEntry.target?.baselineScore === "number" &&
+    Number.isFinite(firstEntry.target.baselineScore)
+  ) {
+    baselineScore = firstEntry.target.baselineScore;
+  }
+
+  for (const entry of entries) {
+    if (entry.improved) improvedLegs += 1;
+    if (entry.wiped) wipedLegs += 1;
+    if (entry.tampered) tamperedLegs += 1;
+    if (typeof entry.costUsd === "number" && Number.isFinite(entry.costUsd)) {
+      totalCostUsd += entry.costUsd;
+    }
+    if (typeof entry.durationMs === "number" && Number.isFinite(entry.durationMs)) {
+      totalDurationMs += entry.durationMs;
+      durations.push(entry.durationMs);
+    }
+    if (typeof entry.finalScore === "number" && Number.isFinite(entry.finalScore)) {
+      if (baselineScore === null) {
+        baselineScore = entry.finalScore;
+      }
+      if (bestScore === null) {
+        bestScore = entry.finalScore;
+      } else if (direction === "min" ? entry.finalScore < bestScore : entry.finalScore > bestScore) {
+        bestScore = entry.finalScore;
+      }
+    }
+  }
+
+  const totalLegs = entries.length;
+  const breakthroughRate = totalLegs === 0 ? 0 : improvedLegs / totalLegs;
+  const wipeRate = totalLegs === 0 ? 0 : wipedLegs / totalLegs;
+  const medianDurationMs = computeMedian(durations);
+  const costPerImprovementUsd = improvedLegs === 0 ? null : totalCostUsd / improvedLegs;
+
+  let totalDelta: number | null = null;
+  if (baselineScore !== null && bestScore !== null) {
+    const rawDelta = scoreDelta(bestScore, baselineScore, direction);
+    totalDelta = Number.isFinite(rawDelta) ? rawDelta : null;
+  }
+
+  return {
+    metrics: {
+      totalLegs,
+      improvedLegs,
+      wipedLegs,
+      tamperedLegs,
+      breakthroughRate,
+      wipeRate,
+      medianDurationMs,
+      totalCostUsd,
+      costPerImprovementUsd,
+      baselineScore,
+      bestScore,
+      totalDelta,
+    },
+    totalDurationMs,
+  };
+}
+
 /**
  * Append-only JSONL audit logger storing leg records at <dataDir>/logs/legs.jsonl.
  */
@@ -214,5 +317,90 @@ export class RelayLogger {
       totalDurationMs,
       bestScore,
     };
+  }
+
+  getScalingMetrics(direction: OptimizationDirection = "max"): ScalingMetrics {
+    return computeScalingMetrics(this.readAll(), direction).metrics;
+  }
+
+  generateMarkdownReport(direction: OptimizationDirection = "max"): string {
+    const entries = this.readAll();
+    const { metrics, totalDurationMs } = computeScalingMetrics(entries, direction);
+
+    const formatScore = (score: number | null): string =>
+      score !== null && Number.isFinite(score) ? String(score) : "N/A";
+    const formatDelta = (delta: number | null): string => {
+      if (delta === null || !Number.isFinite(delta)) return "N/A";
+      return delta > 0 ? `+${delta}` : String(delta);
+    };
+    const formatPct = (rate: number): string => `${(rate * 100).toFixed(1)}%`;
+    const formatDuration = (ms: number): string =>
+      ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(2)}s`;
+    const escapeCell = (value: string): string =>
+      value.replace(/\r?\n/g, " ").replace(/\|/g, "\\|");
+    const deriveVerdict = (entry: LegLogEntry): string => {
+      if (entry.tampered) return "tampered";
+      if (entry.wiped) return "wiped";
+      if (entry.improved) return "improved";
+      if (entry.status === "timed_out") return "timed_out";
+      if (entry.status === "aborted") return "aborted";
+      if (entry.status === "failed") return "failed";
+      return "no_improve";
+    };
+
+    const lines: string[] = [
+      "# Relay Swarm Run Report",
+      "",
+      `- **Direction:** \`${direction}\``,
+      `- **Total legs:** ${metrics.totalLegs}`,
+      `- **Improved / Wiped / Tampered:** ${metrics.improvedLegs} / ${metrics.wipedLegs} / ${metrics.tamperedLegs}`,
+      `- **Rates (Breakthrough / Wipe):** ${formatPct(metrics.breakthroughRate)} / ${formatPct(metrics.wipeRate)}`,
+      `- **Baseline vs Best score:** ${formatScore(metrics.baselineScore)} -> ${formatScore(metrics.bestScore)} (delta: ${formatDelta(metrics.totalDelta)})`,
+      `- **Total cost USD:** $${metrics.totalCostUsd.toFixed(4)} (cost/improvement: ${metrics.costPerImprovementUsd === null ? "N/A" : `$${metrics.costPerImprovementUsd.toFixed(4)}`})`,
+      `- **Duration (Total / Median):** ${formatDuration(totalDurationMs)} / ${formatDuration(metrics.medianDurationMs)}`,
+      "",
+      "| legId | workerId | score | costUsd | verdict | wiped | diffSummary |",
+      "| --- | ---: | ---: | ---: | --- | --- | --- |",
+    ];
+
+    for (const entry of entries) {
+      const score =
+        typeof entry.finalScore === "number" && Number.isFinite(entry.finalScore)
+          ? String(entry.finalScore)
+          : "N/A";
+      const costUsd =
+        typeof entry.costUsd === "number" && Number.isFinite(entry.costUsd)
+          ? `$${entry.costUsd.toFixed(4)}`
+          : "$0.0000";
+      lines.push(
+        `| ${escapeCell(entry.legId)} | ${entry.workerId} | ${score} | ${costUsd} | ${deriveVerdict(entry)} | ${entry.wiped ? "yes" : "no"} | ${escapeCell(entry.diffSummary ?? "")} |`,
+      );
+    }
+
+    if (entries.length === 0) {
+      lines.push("", "_No legs recorded._");
+    }
+
+    return `${lines.join("\n")}\n`;
+  }
+
+  writeMarkdownReport(direction: OptimizationDirection = "max", reportPath?: string): string {
+    const targetPath = reportPath ?? path.join(path.dirname(this.logFilePath), "run-report.md");
+    const dir = path.dirname(targetPath);
+    fs.mkdirSync(dir, { recursive: true });
+    const content = this.generateMarkdownReport(direction);
+    const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+    try {
+      fs.writeFileSync(tmpPath, content, "utf8");
+      fs.renameSync(tmpPath, targetPath);
+    } catch (err) {
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch {
+        // Ignore cleanup errors
+      }
+      throw err;
+    }
+    return targetPath;
   }
 }

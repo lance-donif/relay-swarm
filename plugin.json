@@ -6,9 +6,9 @@
   "description": "Run isolated, clean-artifact multi-agent relay swarms using Paradigm scaling laws, stall-judge termination, and reproducible evaluation gates.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "/relay-swarm init — initialize a clean-artifact relay swarm with an isolated eval command",
-    "/relay-swarm config — tune parallelism (K), stall patience, and allow_peer_chat settings",
-    "/relay-swarm status — inspect active relay legs, best artifact score, and judge verdicts"
+    "/relay-swarm <task> — run an isolated clean-artifact relay optimization swarm",
+    "/relay-swarm board — inspect active relay legs, best score, and judge verdicts",
+    "/relay-swarm panel — generate the visual Swarm/Hive dashboard with pixel bees"
   ],
   "license": "MIT",
   "keywords": [

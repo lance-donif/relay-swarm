@@ -4,8 +4,14 @@
  * Compatible with Bun and Node.js 18+.
  *
  * Usage:
- *   ./scripts/relay-hook.sh --event pre-tool-use
- *   ./scripts/relay-hook.sh --event stop
+ *   ./scripts/relay-hook.sh --event pre-tool-use [--legacy-decision]
+ *   ./scripts/relay-hook.sh --event stop [--legacy-decision]
+ *
+ * Native Antigravity hook schema:
+ *   PreToolUse block -> {"decision": "deny", "reason": "..."}
+ *   Stop reminder    -> {"decision": "continue", "reason": "..."}
+ *   Stop anti-loop   -> {} when continuationActive === true
+ *   --legacy-decision emits "block" instead of "deny" / "continue".
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -35,6 +41,10 @@ function parseEventArg(argv) {
     }
   }
   return '';
+}
+
+function hasLegacyDecisionFlag(argv) {
+  return argv.includes('--legacy-decision');
 }
 
 function readStdinJson() {
@@ -77,7 +87,7 @@ function isSnapshotPath(targetPath) {
     /(^|\/)snapshots(\/|$)/.test(normalized) && /relay[-_]swarm/i.test(normalized);
 }
 
-function handlePreToolUse(payload) {
+function handlePreToolUse(payload, legacyDecision = false) {
   const toolName = String(
     payload.toolName ?? payload.tool_name ?? payload.tool ?? ''
   );
@@ -91,7 +101,7 @@ function handlePreToolUse(payload) {
   for (const target of targets) {
     if (isSnapshotPath(target)) {
       return {
-        decision: 'block',
+        decision: legacyDecision ? 'block' : 'deny',
         reason:
           'Relay Swarm artifact snapshots are strictly read-only. Materialize a clean workspace leg instead.',
       };
@@ -125,7 +135,7 @@ function hasActiveLeg(dataDir) {
   return false;
 }
 
-function handleStop(payload) {
+function handleStop(payload, legacyDecision = false) {
   // CRITICAL: prevent infinite continuation loops.
   if (payload.continuationActive === true || payload.continuation_active === true) {
     return {};
@@ -142,7 +152,7 @@ function handleStop(payload) {
     }
     if (hasActiveLeg(dataDir)) {
       return {
-        decision: 'block',
+        decision: legacyDecision ? 'block' : 'continue',
         reason:
           'Relay Swarm still has an active leg in pool.json and no stop.flag is set. Commit or stop the active leg via relay_commit_leg / relay_stop before finishing.',
       };
@@ -155,7 +165,9 @@ function handleStop(payload) {
   return {};
 }
 
-const event = parseEventArg(process.argv.slice(2));
+const args = process.argv.slice(2);
+const event = parseEventArg(args);
+const legacyDecision = hasLegacyDecisionFlag(args);
 const payload = readStdinJson();
 
 if (!payload) {
@@ -163,9 +175,9 @@ if (!payload) {
 }
 
 if (event === 'pre-tool-use') {
-  respond(handlePreToolUse(payload));
+  respond(handlePreToolUse(payload, legacyDecision));
 } else if (event === 'stop') {
-  respond(handleStop(payload));
+  respond(handleStop(payload, legacyDecision));
 } else {
   respond({});
 }

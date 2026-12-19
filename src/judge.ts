@@ -1,3 +1,5 @@
+import { spawn, type ChildProcessByStdio } from "node:child_process";
+import type { Readable, Writable } from "node:stream";
 import {
   scoreDelta,
   type JudgeConfig,
@@ -325,4 +327,231 @@ export class ModelStallJudge implements JudgeBackend {
 
     return this.fallback.evaluate(observations, config, direction);
   }
+}
+
+const DEFAULT_CLI_JUDGE_COMMAND = "agy";
+const DEFAULT_CLI_JUDGE_ARGS: readonly string[] = ["-p", "--no-server"];
+const DEFAULT_CLI_JUDGE_TIMEOUT_MS = 30_000;
+const DEFAULT_CLI_JUDGE_MAX_PROMPT_BYTES = 65_536;
+const TRUNCATION_MARKER = "\n... [truncated earlier observations] ...\n";
+
+export interface CliJudgeOptions {
+  /** CLI executable to invoke. Defaults to `"agy"`. */
+  command?: string;
+  /** Arguments passed to `command`. Defaults to `["-p", "--no-server"]`. */
+  args?: string[];
+  /** Hard timeout in milliseconds before killing the process group. Defaults to `30_000`. */
+  timeoutMs?: number;
+  /** Maximum UTF-8 byte length of the prompt piped to CLI stdin. Defaults to `65_536`. */
+  maxPromptBytes?: number;
+  /** Optional environment variables merged over `process.env` when spawning the CLI. */
+  env?: Record<string, string>;
+}
+
+/**
+ * Slice a UTF-8 string from the start so its encoded byte length is at most `maxBytes`
+ * without splitting a Unicode surrogate pair.
+ */
+function sliceUtf8Start(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  let bytes = 0;
+  let end = 0;
+  for (const ch of text) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (bytes + chBytes > maxBytes) break;
+    bytes += chBytes;
+    end += ch.length;
+  }
+  return text.slice(0, end);
+}
+
+/**
+ * Slice a UTF-8 string from the end so its encoded byte length is at most `maxBytes`
+ * without splitting a Unicode surrogate pair.
+ */
+function sliceUtf8End(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  const chars = Array.from(text);
+  let bytes = 0;
+  let startIdx = chars.length;
+  for (let i = chars.length - 1; i >= 0; i--) {
+    const ch = chars[i];
+    if (ch === undefined) continue;
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (bytes + chBytes > maxBytes) break;
+    bytes += chBytes;
+    startIdx = i;
+  }
+  return chars.slice(startIdx).join("");
+}
+
+/**
+ * Truncate an oversized judge prompt to fit strictly within `maxBytes` (UTF-8),
+ * preserving the header and trailing recent observations (plus rules footer) when present.
+ */
+function truncatePromptUtf8(prompt: string, maxBytes: number): string {
+  if (maxBytes <= 0) return "";
+  if (Buffer.byteLength(prompt, "utf8") <= maxBytes) return prompt;
+
+  const markerBytes = Buffer.byteLength(TRUNCATION_MARKER, "utf8");
+  if (maxBytes <= markerBytes) {
+    return sliceUtf8Start(prompt, maxBytes);
+  }
+
+  const availableBytes = maxBytes - markerBytes;
+  const lines = prompt.split("\n");
+  const sepIndex = lines.findIndex((line) => line.startsWith("| --- |"));
+  const rulesIndex = lines.findIndex((line, idx) => idx > sepIndex && line.trim() === "Rules:");
+
+  if (sepIndex !== -1 && rulesIndex !== -1) {
+    const headerText = lines.slice(0, sepIndex + 1).join("\n");
+    const headerBytes = Buffer.byteLength(headerText, "utf8");
+    const obsLines = lines.slice(sepIndex + 1, rulesIndex);
+    const footerText = lines.slice(rulesIndex).join("\n");
+    const footerBytes = Buffer.byteLength(footerText, "utf8");
+
+    if (headerBytes + footerBytes + 1 <= availableBytes) {
+      const remainingForObs = availableBytes - headerBytes - footerBytes - 1; // -1 for "\n" joining obs and footer
+      const keptObs: string[] = [];
+      let usedObsBytes = 0;
+      for (let i = obsLines.length - 1; i >= 0; i--) {
+        const line = obsLines[i];
+        if (line === undefined) continue;
+        const addedBytes = Buffer.byteLength(line, "utf8") + (keptObs.length > 0 ? 1 : 0);
+        if (usedObsBytes + addedBytes > remainingForObs) break;
+        usedObsBytes += addedBytes;
+        keptObs.push(line);
+      }
+      keptObs.reverse();
+      const tailText = keptObs.length > 0 ? `${keptObs.join("\n")}\n${footerText}` : footerText;
+      const candidate = `${headerText}${TRUNCATION_MARKER}${tailText}`;
+      if (Buffer.byteLength(candidate, "utf8") <= maxBytes) {
+        return candidate;
+      }
+    }
+  }
+
+  const headBudget = Math.floor(availableBytes * 0.4);
+  const tailBudget = availableBytes - headBudget;
+  return `${sliceUtf8Start(prompt, headBudget)}${TRUNCATION_MARKER}${sliceUtf8End(prompt, tailBudget)}`;
+}
+
+function killProcessGroup(
+  child: ChildProcessByStdio<Writable, Readable, Readable>,
+): void {
+  const pid = child.pid;
+  if (process.platform !== "win32" && typeof pid === "number" && pid > 0) {
+    try {
+      process.kill(-pid, "SIGKILL");
+      return;
+    } catch {
+      // Process group may already have exited; fall back to direct child kill.
+    }
+  }
+  try {
+    child.kill("SIGKILL");
+  } catch {
+    // Child already exited.
+  }
+}
+
+function invokeCliPrompt(
+  command: string,
+  args: readonly string[],
+  timeoutMs: number,
+  maxPromptBytes: number,
+  env: Record<string, string> | undefined,
+  prompt: string,
+): Promise<string> {
+  const boundedPrompt = truncatePromptUtf8(prompt, maxPromptBytes);
+  return new Promise<string>((resolve, reject) => {
+    let settled = false;
+    const child = spawn(command, args, {
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+      ...(env ? { env: { ...process.env, ...env } } : {}),
+    });
+
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      killProcessGroup(child);
+      reject(new Error(`CLI judge timed out after ${timeoutMs}ms (${command}).`));
+    }, timeoutMs);
+
+    const finish = (cb: () => void): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cb();
+    };
+
+    child.stdout.on("data", (chunk: Buffer | string) => {
+      stdoutChunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+    });
+
+    child.stderr.on("data", (chunk: Buffer | string) => {
+      stderrChunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+    });
+
+    child.stdin.on("error", () => {
+      // Ignore EPIPE when the child exits before consuming stdin.
+    });
+
+    child.on("error", (err: Error) => {
+      finish(() => reject(err));
+    });
+
+    child.on("close", (code: number | null, signal: NodeJS.Signals | null) => {
+      if (code === 0 && signal === null) {
+        const output = Buffer.concat(stdoutChunks).toString("utf8");
+        finish(() => resolve(output));
+        return;
+      }
+      const stderr = Buffer.concat(stderrChunks).toString("utf8").trim();
+      const detail =
+        signal !== null
+          ? `terminated by signal ${signal}`
+          : `exited with code ${code ?? "null"}`;
+      const suffix = stderr.length > 0 ? `: ${stderr}` : "";
+      finish(() =>
+        reject(new Error(`CLI judge (${command}) ${detail}${suffix}`)),
+      );
+    });
+
+    child.stdin.end(boundedPrompt, "utf8");
+  });
+}
+
+/**
+ * Create a {@link ModelStallJudge} backed by a non-interactive CLI executable (default: `agy`).
+ * Passes the sanitized (and byte-bounded) judge prompt via stdin, enforces a hard timeout with
+ * detached POSIX process-group kill, and automatically falls back to {@link HeuristicStallJudge}
+ * on any spawn error, timeout, non-zero exit, or malformed JSON output.
+ */
+export function createCliJudgeBackend(
+  options: CliJudgeOptions = {},
+): ModelStallJudge {
+  const command = options.command ?? DEFAULT_CLI_JUDGE_COMMAND;
+  const args = options.args ? [...options.args] : [...DEFAULT_CLI_JUDGE_ARGS];
+  const rawTimeout = options.timeoutMs;
+  const timeoutMs =
+    typeof rawTimeout === "number" && Number.isFinite(rawTimeout) && rawTimeout > 0
+      ? rawTimeout
+      : DEFAULT_CLI_JUDGE_TIMEOUT_MS;
+  const rawMaxPromptBytes = options.maxPromptBytes;
+  const maxPromptBytes =
+    typeof rawMaxPromptBytes === "number" &&
+    Number.isFinite(rawMaxPromptBytes) &&
+    rawMaxPromptBytes > 0
+      ? Math.floor(rawMaxPromptBytes)
+      : DEFAULT_CLI_JUDGE_MAX_PROMPT_BYTES;
+  const env = options.env ? { ...options.env } : undefined;
+
+  return new ModelStallJudge((prompt) =>
+    invokeCliPrompt(command, args, timeoutMs, maxPromptBytes, env, prompt),
+  );
 }

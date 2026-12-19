@@ -10,9 +10,11 @@ import {
   DEFAULT_CONFIG,
   DEFAULT_JUDGE_CONFIG,
   HeuristicStallJudge,
+  MAX_SPAWN_HOLD_MS,
   ModelStallJudge,
   RelayLogger,
   RelaySwarmScheduler,
+  createCliJudgeBackend,
   deserializeConfig,
   generateTarget,
   isBetterScore,
@@ -20,6 +22,7 @@ import {
   saveConfig,
   scoreDelta,
   serializeConfig,
+  validateConfig,
   type ArtifactSnapshot,
   type JudgeConfig,
   type JudgeDecision,
@@ -1024,7 +1027,7 @@ describe('Pillar 5: Deterministic Async Interleaving Fuzzing', () => {
 // Pillar 6 — End-to-End MCP Stdio Smoke Test (scripts/run-mcp.sh)
 // ---------------------------------------------------------------------------
 describe('Pillar 6: End-to-End MCP Stdio Smoke Test', () => {
-  test('exercises all 6 MCP tools over stdio JSON-RPC 2.0 and exits cleanly', async () => {
+  test('exercises all 9 MCP tools over stdio JSON-RPC 2.0 and exits cleanly', async () => {
     const dataDir = createTempDir('rs-mcp-e2e-');
     const seedDir = createTempDir('rs-mcp-seed-');
     fs.writeFileSync(path.join(seedDir, 'score.txt'), '10', 'utf8');
@@ -1101,12 +1104,15 @@ describe('Pillar 6: End-to-End MCP Stdio Smoke Test', () => {
       // 3. tools/list
       const listResp = await sendRequest('tools/list');
       const tools = (listResp.result as { tools: Array<{ name: string }> }).tools.map((t) => t.name);
+      expect(tools.length).toBe(9);
       expect(tools.sort()).toEqual([
         'relay_commit_leg',
         'relay_configure',
         'relay_get_logs',
         'relay_init',
         'relay_next_leg_spec',
+        'relay_panel',
+        'relay_report',
         'relay_status',
         'relay_stop',
       ]);
@@ -1190,6 +1196,37 @@ describe('Pillar 6: End-to-End MCP Stdio Smoke Test', () => {
       expect(summary.totalLegs).toBe(1);
       expect(summary.improvedLegs).toBe(1);
       expect(summary.bestScore).toBe(42.5);
+
+      // 9b. relay_report (inline + write: true)
+      const reportInline = parseToolPayload(
+        await sendRequest('tools/call', { name: 'relay_report', arguments: {} }),
+      );
+      expect(typeof reportInline.report).toBe('string');
+      expect(reportInline.report as string).toContain('# Relay Swarm Run Report');
+      expect(reportInline.report as string).toContain('42.5');
+      expect(reportInline.report as string).toContain('Rates (Breakthrough / Wipe)');
+      expect(reportInline.report as string).toContain('Duration (Total / Median)');
+
+      const reportWritten = parseToolPayload(
+        await sendRequest('tools/call', { name: 'relay_report', arguments: { write: true } }),
+      );
+      expect(typeof reportWritten.reportPath).toBe('string');
+      expect(fs.existsSync(reportWritten.reportPath as string)).toBe(true);
+      const diskReport = fs.readFileSync(reportWritten.reportPath as string, 'utf8');
+      expect(diskReport).toBe(reportWritten.report as string);
+
+      // 9c. relay_panel (writes standalone HTML dashboard)
+      const panelPayload = parseToolPayload(
+        await sendRequest('tools/call', { name: 'relay_panel', arguments: {} }),
+      );
+      expect(typeof panelPayload.panelPath).toBe('string');
+      expect(fs.existsSync(panelPayload.panelPath as string)).toBe(true);
+      expect(panelPayload.isDemo).toBe(false);
+      expect(panelPayload.totalLegs).toBe(1);
+      expect(panelPayload.promotedLegs).toBe(1);
+      const panelHtml = fs.readFileSync(panelPayload.panelPath as string, 'utf8');
+      expect(panelHtml).toContain('<!DOCTYPE html>');
+      expect(panelHtml).toContain('hive-graph-svg');
 
       // 10. relay_stop writes stop.flag, status reports stopRequested: true, next_leg_spec rejects
       const stopPayload = parseToolPayload(
@@ -1429,5 +1466,478 @@ describe('Round 2 Additions', () => {
     expect(stderrText).toContain('18.20.4');
     expect(stderrText).toContain('too old');
     expect(stderrText).toContain('22.6');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Rounds 1–8 Capabilities
+// ---------------------------------------------------------------------------
+describe('Rounds 1–8 Capabilities', () => {
+  const RELAY_HOOK_MJS = path.join(PLUGIN_ROOT, 'scripts', 'relay-hook.mjs');
+
+  const makeEntry = (overrides: Partial<LegLogEntry> = {}): LegLogEntry => {
+    const now = new Date().toISOString();
+    return {
+      legId: overrides.legId ?? 'leg-x',
+      legIndex: overrides.legIndex ?? 0,
+      workerId: overrides.workerId ?? 0,
+      parentArtifactId: null,
+      publishedArtifactId: null,
+      backtracked: false,
+      peerChatEnabled: false,
+      target: {
+        workerId: 0,
+        legIndex: 0,
+        baselineScore: 10,
+        targetScore: 12,
+        aggressiveness: 0.2,
+        profile: 'balanced',
+        direction: 'max',
+        rationale: 'round-9-test',
+      },
+      evalResult: null,
+      judgeDecision: null,
+      costUsd: 0.5,
+      finalScore: 10,
+      improved: false,
+      wiped: false,
+      tampered: false,
+      startedAt: now,
+      finishedAt: now,
+      durationMs: 100,
+      status: 'completed',
+      ...overrides,
+    };
+  };
+
+  // 1. Round 1: src/evaluator.ts maxOutputBytes tail-buffer truncation + invalid timeoutMs fallback
+  test('Round 1: runIsolatedEval maxOutputBytes tail-buffer preserves final SCORE= & JSON line and falls back on invalid timeoutMs', async () => {
+    const ws = createTempDir('rs-r1-eval-');
+    fs.writeFileSync(path.join(ws, 'main.txt'), 'ok\n', 'utf8');
+
+    const resEq = await runIsolatedEval({
+      evalCommand:
+        'node -e "process.stdout.write(\'SCORE=1\\n\' + \'x\'.repeat(5000) + \'\\nSCORE=77.5\\n\');"',
+      workspaceDir: ws,
+      artifactPaths: ['main.txt'],
+      maxOutputBytes: 256,
+      timeoutMs: 5000,
+    });
+    expect(resEq.exitCode).toBe(0);
+    expect(resEq.score).toBe(77.5);
+    expect(resEq.rawOutput).toContain('[...output truncated to last 256 bytes...]');
+
+    const resJson = await runIsolatedEval({
+      evalCommand:
+        'node -e "process.stdout.write(\'{\\"score\\":1}\\n\' + \'y\'.repeat(5000) + \'\\n{\\"score\\":91.25}\\n\');"',
+      workspaceDir: ws,
+      artifactPaths: ['main.txt'],
+      maxOutputBytes: 256,
+      timeoutMs: 5000,
+    });
+    expect(resJson.exitCode).toBe(0);
+    expect(resJson.score).toBe(91.25);
+    expect(resJson.rawOutput).toContain('[...output truncated to last 256 bytes...]');
+
+    // Invalid timeoutMs values (0, -50, NaN, Infinity) must fall back to default positive timeout
+    for (const invalidTimeout of [0, -50, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const resFallback = await runIsolatedEval({
+        evalCommand: 'echo SCORE=12.5',
+        workspaceDir: ws,
+        artifactPaths: ['main.txt'],
+        timeoutMs: invalidTimeout,
+      });
+      expect(resFallback.exitCode).toBe(0);
+      expect(resFallback.score).toBe(12.5);
+      expect(resFallback.error).toBeUndefined();
+    }
+  });
+
+  // 2. Round 2: src/artifact-store.ts pool.json.bak recovery + pruneOldSnapshots()
+  test('Round 2: ArtifactStore recovers from pool.json.bak on corrupt pool.json and pruneOldSnapshots preserves bestArtifactId & Top-K', () => {
+    const storeDir = createTempDir('rs-r2-store-');
+    const srcDir = createTempDir('rs-r2-src-');
+    const store = registerStoreForCleanup(new ArtifactStore(storeDir, 'max', 3, 2026));
+
+    const published: ArtifactSnapshot[] = [];
+    for (const score of [10, 50, 20, 40, 30, 60]) {
+      fs.writeFileSync(path.join(srcDir, 'artifact.txt'), `v-${score}`, 'utf8');
+      published.push(
+        store.publish({
+          legId: `leg-${score}`,
+          workerId: 0,
+          parentArtifactId: store.getBest()?.id ?? null,
+          score,
+          sourceDir: srcDir,
+          artifactPaths: ['artifact.txt'],
+        }),
+      );
+    }
+
+    const poolPath = path.join(storeDir, 'pool.json');
+    const bakPath = path.join(storeDir, 'pool.json.bak');
+    expect(fs.existsSync(bakPath)).toBe(true);
+
+    // Corrupt pool.json and verify automatic recovery from pool.json.bak
+    const bakHistory = JSON.parse(fs.readFileSync(bakPath, 'utf8')) as {
+      history: ArtifactSnapshot[];
+      bestArtifactId: string;
+    };
+    const origPoolJson = fs.readFileSync(poolPath, 'utf8');
+    fs.writeFileSync(poolPath, '{corrupt json', 'utf8');
+
+    const recoveredStore = registerStoreForCleanup(new ArtifactStore(storeDir, 'max', 3, 2026));
+    expect(recoveredStore.getBest()?.id).toBe(bakHistory.bestArtifactId);
+    expect(recoveredStore.getTopK(10).length).toBe(bakHistory.history.length);
+
+    // Restore full pool.json and test pruneOldSnapshots(keepCount)
+    fs.writeFileSync(poolPath, origPoolJson, 'utf8');
+    store.reload();
+    const bestBefore = store.getBest()!;
+    const top3Ids = new Set(store.getTopK(3).map((s) => s.id));
+    expect(bestBefore.score).toBe(60);
+    expect(top3Ids.size).toBe(3);
+
+    const prunedCount = store.pruneOldSnapshots(3);
+    expect(prunedCount).toBe(3);
+
+    const remainingTopK = store.getTopK(10);
+    expect(remainingTopK.length).toBe(3);
+    expect(store.getBest()?.id).toBe(bestBefore.id);
+    for (const snap of remainingTopK) {
+      expect(top3Ids.has(snap.id)).toBe(true);
+      expect(fs.existsSync(snap.snapshotDir)).toBe(true);
+      expect(store.verifyIntegrity(snap)).toBe(true);
+    }
+    for (const snap of published) {
+      if (!top3Ids.has(snap.id)) {
+        expect(fs.existsSync(snap.snapshotDir)).toBe(false);
+      }
+    }
+  });
+
+  // 3. Round 3: src/config.ts spawnHoldMs round-trip & bounds + src/target-generator.ts 1-ULP near-y* boundary
+  test('Round 3: config spawnHoldMs round-trips & enforces bounds; generateTarget handles 1-ULP near-y* boundary', () => {
+    const tmpDir = createTempDir('rs-r3-cfg-');
+    const cfgPath = path.join(tmpDir, 'cfg.json');
+    const baseCfg: RelaySwarmConfig = {
+      ...DEFAULT_CONFIG,
+      evalCommand: 'echo SCORE=1',
+      artifactPaths: ['a.txt'],
+      spawnHoldMs: 250,
+      dataDir: tmpDir,
+    };
+
+    expect(deserializeConfig(serializeConfig(baseCfg)).spawnHoldMs).toBe(250);
+    saveConfig(baseCfg, cfgPath);
+    expect(loadConfig(undefined, cfgPath).spawnHoldMs).toBe(250);
+
+    // Valid boundary values
+    expect(() => validateConfig({ ...baseCfg, spawnHoldMs: 0 })).not.toThrow();
+    expect(() => validateConfig({ ...baseCfg, spawnHoldMs: MAX_SPAWN_HOLD_MS })).not.toThrow();
+
+    // Invalid boundary values
+    for (const badHold of [-1, MAX_SPAWN_HOLD_MS + 1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => validateConfig({ ...baseCfg, spawnHoldMs: badHold })).toThrow(/spawnHoldMs/);
+    }
+
+    // 1-ULP near-y* boundary for both 'min' and 'max'
+    const yStarMin = 1.0;
+    const oneUlpAbove = yStarMin + Number.EPSILON;
+    const minRes = generateTarget({
+      baselineScore: oneUlpAbove,
+      direction: 'min',
+      workerId: 0,
+      legIndex: 0,
+      totalWorkers: 1,
+      theoreticalOptimum: yStarMin,
+      baseAggressiveness: 0.15,
+    });
+    expect(minRes.targetScore).toBe(yStarMin);
+    expect(minRes.targetScore).toBeLessThan(oneUlpAbove);
+    expect(minRes.targetScore).toBeGreaterThanOrEqual(yStarMin);
+
+    const yStarMax = 1.0 + Number.EPSILON;
+    const oneUlpBelow = 1.0;
+    const maxRes = generateTarget({
+      baselineScore: oneUlpBelow,
+      direction: 'max',
+      workerId: 0,
+      legIndex: 0,
+      totalWorkers: 1,
+      theoreticalOptimum: yStarMax,
+      baseAggressiveness: 0.15,
+    });
+    expect(maxRes.targetScore).toBe(yStarMax);
+    expect(maxRes.targetScore).toBeGreaterThan(oneUlpBelow);
+    expect(maxRes.targetScore).toBeLessThanOrEqual(yStarMax);
+  });
+
+  // 4. Round 5: src/judge.ts createCliJudgeBackend() stdin + maxPromptBytes + env + missing binary/timeout fallback
+  test('Round 5: createCliJudgeBackend pipes stdin, truncates oversized prompts preserving header/latest rows/footer, forwards env, and falls back on missing binary/timeout', async () => {
+    const tmpDir = createTempDir('rs-r5-judge-');
+    const capturedPromptPath = path.join(tmpDir, 'captured-prompt.txt');
+    const capturedEnvPath = path.join(tmpDir, 'captured-env.txt');
+    const scriptPath = path.join(tmpDir, 'mock-judge.mjs');
+
+    fs.writeFileSync(
+      scriptPath,
+      [
+        "import fs from 'node:fs';",
+        "const input = fs.readFileSync(0, 'utf8');",
+        `fs.writeFileSync(${JSON.stringify(capturedPromptPath)}, input, 'utf8');`,
+        `fs.writeFileSync(${JSON.stringify(capturedEnvPath)}, process.env.RELAY_JUDGE_PROBE ?? '', 'utf8');`,
+        "console.log(JSON.stringify({ verdict: 'continue', reason: 'mock cli ok', confidence: 0.91 }));",
+      ].join('\n'),
+      'utf8',
+    );
+
+    const observations: JudgeObservation[] = Array.from({ length: 40 }, (_, i) => ({
+      step: i,
+      score: 10 + i * 0.0001,
+      diffLines: 1,
+      isStructuralChange: false,
+      actionSummary: `obs-row-${i} ${'z'.repeat(80)}`,
+    }));
+
+    const maxPromptBytes = 1400;
+    const cliJudge = createCliJudgeBackend({
+      command: process.execPath,
+      args: [scriptPath],
+      maxPromptBytes,
+      timeoutMs: 5000,
+      env: { RELAY_JUDGE_PROBE: 'forwarded-value-42' },
+    });
+
+    const decision = await cliJudge.evaluate(observations, DEFAULT_JUDGE_CONFIG, 'max');
+    expect(decision.verdict).toBe('continue');
+    expect(decision.reason).toBe('mock cli ok');
+    expect(decision.shouldWipe).toBe(false);
+
+    const capturedPrompt = fs.readFileSync(capturedPromptPath, 'utf8');
+    expect(Buffer.byteLength(capturedPrompt, 'utf8')).toBeLessThanOrEqual(maxPromptBytes);
+    expect(capturedPrompt).toContain('Observations:');
+    expect(capturedPrompt).toContain('... [truncated earlier observations] ...');
+    expect(capturedPrompt).toContain('obs-row-39');
+    expect(capturedPrompt).toContain('Rules:');
+    expect(fs.readFileSync(capturedEnvPath, 'utf8')).toBe('forwarded-value-42');
+
+    // Missing binary falls back to HeuristicStallJudge
+    const stagnantObs: JudgeObservation[] = [
+      { step: 0, score: 10, diffLines: 1, isStructuralChange: false, actionSummary: 't1' },
+      { step: 1, score: 10, diffLines: 1, isStructuralChange: false, actionSummary: 't2' },
+      { step: 2, score: 10, diffLines: 1, isStructuralChange: false, actionSummary: 't3' },
+    ];
+    const missingJudge = createCliJudgeBackend({
+      command: '/nonexistent/binary/relay-judge-missing',
+      timeoutMs: 1000,
+    });
+    const missingRes = await missingJudge.evaluate(stagnantObs, DEFAULT_JUDGE_CONFIG, 'max');
+    expect(missingRes.verdict).toBe('stall_micro_tuning');
+    expect(missingRes.shouldWipe).toBe(true);
+
+    // Timeout falls back to HeuristicStallJudge quickly
+    const slowJudge = createCliJudgeBackend({
+      command: process.execPath,
+      args: ['-e', 'setTimeout(() => console.log("ok"), 5000)'],
+      timeoutMs: 120,
+    });
+    const t0 = Date.now();
+    const timeoutRes = await slowJudge.evaluate(stagnantObs, DEFAULT_JUDGE_CONFIG, 'max');
+    expect(Date.now() - t0).toBeLessThan(2000);
+    expect(timeoutRes.verdict).toBe('stall_micro_tuning');
+    expect(timeoutRes.shouldWipe).toBe(true);
+  });
+
+  // 6. Round 6: scripts/relay-hook.mjs native Antigravity schema
+  test('Round 6: scripts/relay-hook.mjs emits native deny/continue, supports --legacy-decision, and anti-loop continuationActive -> {}', () => {
+    const dataDir = createTempDir('rs-r6-hook-');
+    fs.writeFileSync(
+      path.join(dataDir, 'pool.json'),
+      JSON.stringify({ activeLegs: [{ legId: 'leg-active', status: 'running' }] }),
+      'utf8',
+    );
+
+    const runHook = (args: string[], payload: Record<string, unknown>, env?: Record<string, string>) => {
+      const res = Bun.spawnSync([process.execPath, RELAY_HOOK_MJS, ...args], {
+        stdin: Buffer.from(JSON.stringify(payload), 'utf8'),
+        stdout: 'pipe',
+        stderr: 'pipe',
+        env: { ...process.env, RELAY_SWARM_DATA_DIR: dataDir, ...env },
+      });
+      expect(res.exitCode).toBe(0);
+      return JSON.parse(new TextDecoder().decode(res.stdout).trim()) as Record<string, unknown>;
+    };
+
+    // PreToolUse native 'deny'
+    const preDeny = runHook(['--event', 'pre-tool-use'], {
+      toolName: 'write_to_file',
+      toolInput: { TargetFile: '/tmp/.relay-swarm/snapshots/art-1/code.ts' },
+    });
+    expect(preDeny.decision).toBe('deny');
+    expect(typeof preDeny.reason).toBe('string');
+
+    // PreToolUse --legacy-decision 'block'
+    const preLegacy = runHook(['--event', 'pre-tool-use', '--legacy-decision'], {
+      toolName: 'edit_file',
+      toolInput: { path: '/tmp/.relay-swarm/snapshots/art-1/code.ts' },
+    });
+    expect(preLegacy.decision).toBe('block');
+
+    // Stop native 'continue'
+    const stopContinue = runHook(['--event', 'stop'], { cwd: dataDir });
+    expect(stopContinue.decision).toBe('continue');
+    expect(typeof stopContinue.reason).toBe('string');
+
+    // Stop --legacy-decision 'block'
+    const stopLegacy = runHook(['--event', 'stop', '--legacy-decision'], { cwd: dataDir });
+    expect(stopLegacy.decision).toBe('block');
+
+    // Stop anti-loop continuationActive: true -> {}
+    const stopAntiLoop = runHook(['--event', 'stop'], { cwd: dataDir, continuationActive: true });
+    expect(stopAntiLoop).toEqual({});
+  });
+
+  // 7. Round 7: src/scheduler.ts spawnHoldMs stagger + instant abort on requestStop()
+  test('Round 7: RelaySwarmScheduler staggers worker > 0 by spawnHoldMs and aborts hold immediately on requestStop()', async () => {
+    const dataDir = createTempDir('rs-r7-sched-');
+    const store = registerStoreForCleanup(
+      new ArtifactStore(path.join(dataDir, 'store'), 'max', 3, 77),
+    );
+    const logger = new RelayLogger(dataDir);
+
+    // Part A: verify stagger delay
+    const staggerScheduler = new RelaySwarmScheduler(
+      {
+        evalCommand: 'echo SCORE=1',
+        artifactPaths: ['a.txt'],
+        direction: 'max',
+        concurrency: 2,
+        spawnHoldMs: 120,
+        maxTotalLegs: 2,
+        legBudgetUsd: 1,
+        globalBudgetUsd: 10,
+        legTimeoutMs: 5000,
+        dataDir,
+      },
+      store,
+      logger,
+    );
+
+    const startTimes: Record<number, number> = {};
+    const tStart = Date.now();
+    await staggerScheduler.runSwarm(async (ctx) => {
+      if (startTimes[ctx.workerId] === undefined) {
+        startTimes[ctx.workerId] = Date.now() - tStart;
+      }
+      fs.writeFileSync(path.join(ctx.workspaceDir, 'a.txt'), 'ok', 'utf8');
+      await new Promise((resolve) => setTimeout(resolve, 180));
+      return { costUsd: 0.1 };
+    });
+    expect(startTimes[0]).toBeDefined();
+    expect(startTimes[1]).toBeDefined();
+    expect(startTimes[1]! - startTimes[0]!).toBeGreaterThanOrEqual(80);
+
+    // Part B: verify instant abort during long spawnHoldMs on requestStop()
+    const abortDataDir = createTempDir('rs-r7-abort-');
+    const abortStore = registerStoreForCleanup(
+      new ArtifactStore(path.join(abortDataDir, 'store'), 'max', 3, 78),
+    );
+    const abortLogger = new RelayLogger(abortDataDir);
+    const abortScheduler = new RelaySwarmScheduler(
+      {
+        evalCommand: 'echo SCORE=1',
+        artifactPaths: ['a.txt'],
+        direction: 'max',
+        concurrency: 2,
+        spawnHoldMs: 5000,
+        maxTotalLegs: 4,
+        legBudgetUsd: 1,
+        globalBudgetUsd: 10,
+        legTimeoutMs: 5000,
+        dataDir: abortDataDir,
+      },
+      abortStore,
+      abortLogger,
+    );
+
+    const tAbort = Date.now();
+    const runPromise = abortScheduler.runSwarm(async (ctx, signal) => {
+      fs.writeFileSync(path.join(ctx.workspaceDir, 'a.txt'), 'ok', 'utf8');
+      abortScheduler.requestStop('abort_during_hold');
+      await new Promise<void>((resolve) => {
+        if (signal.aborted) return resolve();
+        signal.addEventListener('abort', () => resolve(), { once: true });
+      });
+      return { costUsd: 0.1 };
+    });
+    const abortResult = await runPromise;
+    expect(Date.now() - tAbort).toBeLessThan(1000);
+    expect(abortResult.stoppedReason).toBe('stopped');
+  });
+
+  // 8. Round 8: src/logger.ts getScalingMetrics() odd/even/empty/zero-improvement + generateMarkdownReport()
+  test('Round 8: RelayLogger.getScalingMetrics handles empty, zero-improvement, odd, and even counts and generateMarkdownReport includes metrics', () => {
+    // Empty
+    const emptyLogger = new RelayLogger(createTempDir('rs-r8-empty-'));
+    const emptyMetrics = emptyLogger.getScalingMetrics('max');
+    expect(emptyMetrics).toEqual({
+      totalLegs: 0,
+      improvedLegs: 0,
+      wipedLegs: 0,
+      tamperedLegs: 0,
+      breakthroughRate: 0,
+      wipeRate: 0,
+      medianDurationMs: 0,
+      totalCostUsd: 0,
+      costPerImprovementUsd: null,
+      baselineScore: null,
+      bestScore: null,
+      totalDelta: null,
+    });
+
+    // Zero improvement
+    const zeroLogger = new RelayLogger(createTempDir('rs-r8-zero-'));
+    zeroLogger.append(makeEntry({ legId: 'z1', legIndex: 0, finalScore: 10, improved: false, wiped: true, costUsd: 1.5, durationMs: 200 }));
+    zeroLogger.append(makeEntry({ legId: 'z2', legIndex: 1, finalScore: 10, improved: false, wiped: false, costUsd: 0.5, durationMs: 400 }));
+    const zeroMetrics = zeroLogger.getScalingMetrics('max');
+    expect(zeroMetrics.totalLegs).toBe(2);
+    expect(zeroMetrics.improvedLegs).toBe(0);
+    expect(zeroMetrics.costPerImprovementUsd).toBeNull();
+    expect(zeroMetrics.breakthroughRate).toBe(0);
+    expect(zeroMetrics.wipeRate).toBe(0.5);
+    expect(zeroMetrics.medianDurationMs).toBe(300); // even count: (200 + 400) / 2
+    expect(zeroMetrics.totalDelta).toBe(0);
+
+    // Odd count (3 entries) with improvement
+    const oddLogger = new RelayLogger(createTempDir('rs-r8-odd-'));
+    oddLogger.append(makeEntry({ legId: 'o1', legIndex: 0, finalScore: 12, improved: true, costUsd: 1.0, durationMs: 100 }));
+    oddLogger.append(makeEntry({ legId: 'o2', legIndex: 1, finalScore: 12, improved: false, wiped: true, costUsd: 2.0, durationMs: 900 }));
+    oddLogger.append(makeEntry({ legId: 'o3', legIndex: 2, finalScore: 20, improved: true, costUsd: 3.0, durationMs: 300 }));
+    const oddMetrics = oddLogger.getScalingMetrics('max');
+    expect(oddMetrics.totalLegs).toBe(3);
+    expect(oddMetrics.improvedLegs).toBe(2);
+    expect(oddMetrics.wipedLegs).toBe(1);
+    expect(oddMetrics.medianDurationMs).toBe(300); // odd count sorted: [100, 300, 900]
+    expect(oddMetrics.totalCostUsd).toBeCloseTo(6.0, 9);
+    expect(oddMetrics.costPerImprovementUsd).toBeCloseTo(3.0, 9);
+    expect(oddMetrics.baselineScore).toBe(10);
+    expect(oddMetrics.bestScore).toBe(20);
+    expect(oddMetrics.totalDelta).toBe(10);
+
+    const report = oddLogger.generateMarkdownReport('max');
+    expect(report).toContain('# Relay Swarm Run Report');
+    expect(report).toContain('**Rates (Breakthrough / Wipe):** 66.7% / 33.3%');
+    expect(report).toContain('**Baseline vs Best score:** 10 -> 20 (delta: +10)');
+    expect(report).toContain('cost/improvement: $3.0000');
+    expect(report).toContain('**Duration (Total / Median):** 1.30s / 300ms');
+
+    // Even count (4 entries) with min direction
+    oddLogger.append(makeEntry({ legId: 'o4', legIndex: 3, finalScore: 5, improved: true, costUsd: 1.0, durationMs: 500 }));
+    const evenMetrics = oddLogger.getScalingMetrics('min');
+    expect(evenMetrics.totalLegs).toBe(4);
+    expect(evenMetrics.medianDurationMs).toBe(400); // even count sorted: [100, 300, 500, 900] -> (300 + 500) / 2
+    expect(evenMetrics.bestScore).toBe(5);
+    expect(evenMetrics.totalDelta).toBe(5); // min: baseline 10 - best 5 = +5
   });
 });

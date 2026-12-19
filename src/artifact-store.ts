@@ -16,6 +16,7 @@ import type { ArtifactSnapshot, OptimizationDirection } from './types.ts';
 import { isBetterScore } from './types.ts';
 
 const POOL_INDEX_FILENAME = 'pool.json';
+const POOL_BACKUP_FILENAME = 'pool.json.bak';
 const SNAPSHOTS_DIRNAME = 'snapshots';
 
 const FORBIDDEN_PATH_SEGMENTS = new Set([
@@ -81,9 +82,38 @@ function makeTreeReadOnly(rootDir: string): void {
   }
 }
 
-function atomicWriteJson(filePath: string, value: unknown): void {
+function parsePoolIndex(raw: string): PoolIndex | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (
+    typeof parsed !== 'object' ||
+    parsed === null ||
+    !Array.isArray((parsed as { history?: unknown }).history)
+  ) {
+    return null;
+  }
+  return parsed as PoolIndex;
+}
+
+function atomicWriteJson(filePath: string, value: unknown, backupPath?: string): void {
   const dir = dirname(filePath);
   mkdirSync(dir, { recursive: true });
+  if (backupPath && existsSync(filePath)) {
+    try {
+      const existingRaw = readFileSync(filePath, 'utf8');
+      if (parsePoolIndex(existingRaw) !== null) {
+        const bakTmp = `${backupPath}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
+        writeFileSync(bakTmp, existingRaw, 'utf8');
+        renameSync(bakTmp, backupPath);
+      }
+    } catch {
+      // Preserve the previous valid backup if the current file cannot be read or validated.
+    }
+  }
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
   writeFileSync(tmpPath, JSON.stringify(value, null, 2) + '\n', 'utf8');
   renameSync(tmpPath, filePath);
@@ -150,6 +180,7 @@ export class ArtifactStore {
   private readonly storeDir: string;
   private readonly snapshotsDir: string;
   private readonly poolPath: string;
+  private readonly poolBackupPath: string;
   private readonly direction: OptimizationDirection;
   private readonly topK: number;
   private readonly defaultRng: () => number;
@@ -174,12 +205,13 @@ export class ArtifactStore {
     this.storeDir = resolve(storeDir);
     this.snapshotsDir = join(this.storeDir, SNAPSHOTS_DIRNAME);
     this.poolPath = join(this.storeDir, POOL_INDEX_FILENAME);
+    this.poolBackupPath = join(this.storeDir, POOL_BACKUP_FILENAME);
     this.direction = direction;
     this.topK = topK;
     this.defaultRng = seed !== undefined ? createSeededRng(seed) : Math.random;
 
     mkdirSync(this.snapshotsDir, { recursive: true });
-    if (existsSync(this.poolPath)) {
+    if (existsSync(this.poolPath) || existsSync(this.poolBackupPath)) {
       this.reload();
     }
   }
@@ -275,7 +307,7 @@ export class ArtifactStore {
     // Reload disk state before mutating history so concurrent ArtifactStore instances
     // sharing storeDir do not overwrite each other's published snapshots.
     const priorInMemory = [...this.history];
-    if (existsSync(this.poolPath)) {
+    if (existsSync(this.poolPath) || existsSync(this.poolBackupPath)) {
       this.reload();
     }
     const seenIds = new Set(this.history.map((s) => s.id));
@@ -406,21 +438,111 @@ export class ArtifactStore {
     return true;
   }
 
-  /** Reloads persisted `pool.json` and recomputes best/Top-K consistency. */
+  /**
+   * Deletes non-Top-K, non-best historical snapshot directories from
+   * `<storeDir>/snapshots/` (restoring writable permissions before removal),
+   * updates `pool.json` when any snapshots are pruned, and returns the count
+   * of pruned snapshots.
+   */
+  pruneOldSnapshots(keepCount?: number): number {
+    const limit = keepCount ?? this.topK;
+    if (!Number.isInteger(limit) || limit < 1) {
+      throw new Error(`keepCount must be an integer >= 1, got ${String(limit)}`);
+    }
+
+    if (existsSync(this.poolPath) || existsSync(this.poolBackupPath)) {
+      this.reload();
+    }
+
+    const keepIds = new Set<string>();
+    if (this.bestArtifactId) {
+      keepIds.add(this.bestArtifactId);
+    }
+    for (const snap of this.getTopK(limit)) {
+      keepIds.add(snap.id);
+    }
+
+    const kept: ArtifactSnapshot[] = [];
+    const toPrune: ArtifactSnapshot[] = [];
+    for (const snap of this.history) {
+      if (keepIds.has(snap.id)) {
+        kept.push(snap);
+      } else {
+        toPrune.push(snap);
+      }
+    }
+
+    if (toPrune.length === 0) {
+      return 0;
+    }
+
+    for (const snap of toPrune) {
+      const targetDir = resolve(snap.snapshotDir || join(this.snapshotsDir, snap.id));
+      const relCheck = relative(this.snapshotsDir, targetDir);
+      if (
+        relCheck === '' ||
+        relCheck.startsWith('..') ||
+        isAbsolute(relCheck)
+      ) {
+        continue;
+      }
+      if (existsSync(targetDir)) {
+        makeTreeWritable(targetDir);
+        rmSync(targetDir, { recursive: true, force: true });
+      }
+    }
+
+    this.history = kept;
+    this.recomputeIndex();
+    this.persistIndex();
+    return toPrune.length;
+  }
+
+  /** Reloads persisted `pool.json` (recovering from `pool.json.bak` if corrupt) and recomputes best/Top-K consistency. */
   reload(): void {
-    if (!existsSync(this.poolPath)) {
+    const hasPool = existsSync(this.poolPath);
+    const hasBackup = existsSync(this.poolBackupPath);
+
+    if (!hasPool && !hasBackup) {
       this.history = [];
       this.bestArtifactId = null;
       this.topKIds = [];
       return;
     }
-    const raw = readFileSync(this.poolPath, 'utf8');
-    const parsed = JSON.parse(raw) as PoolIndex;
-    if (!parsed || !Array.isArray(parsed.history)) {
-      throw new Error(`Corrupt pool index at ${this.poolPath}`);
+
+    if (hasPool) {
+      try {
+        const raw = readFileSync(this.poolPath, 'utf8');
+        const parsed = parsePoolIndex(raw);
+        if (parsed !== null) {
+          this.history = parsed.history;
+          this.recomputeIndex();
+          return;
+        }
+      } catch {
+        // Fall through to backup recovery below.
+      }
+
+      process.stderr.write(
+        `[ArtifactStore] Warning: corrupt pool index at ${this.poolPath}; attempting recovery from ${this.poolBackupPath}\n`,
+      );
     }
-    this.history = parsed.history;
-    this.recomputeIndex();
+
+    if (hasBackup) {
+      try {
+        const backupRaw = readFileSync(this.poolBackupPath, 'utf8');
+        const backupParsed = parsePoolIndex(backupRaw);
+        if (backupParsed !== null) {
+          this.history = backupParsed.history;
+          this.recomputeIndex();
+          return;
+        }
+      } catch {
+        // Fall through to error below.
+      }
+    }
+
+    throw new Error(`Corrupt pool index at ${this.poolPath}`);
   }
 
   /** Restores writable permissions across snapshots for safe store teardown. */
@@ -450,6 +572,6 @@ export class ArtifactStore {
       topKIds: this.topKIds,
       history: this.history,
     };
-    atomicWriteJson(this.poolPath, index);
+    atomicWriteJson(this.poolPath, index, this.poolBackupPath);
   }
 }

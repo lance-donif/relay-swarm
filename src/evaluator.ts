@@ -5,6 +5,7 @@ import { spawn } from "node:child_process";
 import type { EvalResult } from "./types.ts";
 
 const DEFAULT_TIMEOUT_MS = 60_000;
+const DEFAULT_MAX_OUTPUT_BYTES = 1_048_576;
 const KILL_GRACE_MS = 2_000;
 
 export interface IsolatedEvalParams {
@@ -12,6 +13,7 @@ export interface IsolatedEvalParams {
   workspaceDir: string;
   artifactPaths: string[];
   timeoutMs?: number;
+  maxOutputBytes?: number;
   env?: Record<string, string>;
   evalHarnessDir?: string;
 }
@@ -19,6 +21,72 @@ export interface IsolatedEvalParams {
 interface HarnessEntry {
   relPath: string;
   isDir: boolean;
+}
+
+interface TailBuffer {
+  append(chunk: Buffer): void;
+  toString(): string;
+  isTruncated(): boolean;
+}
+
+/**
+ * Bounded byte buffer that keeps the trailing `maxBytes` of output so final
+ * score lines (SCORE=, score:, JSON) are preserved without unbounded memory growth.
+ */
+function createTailBuffer(maxBytes: number): TailBuffer {
+  let chunks: Buffer[] = [];
+  let totalBytes = 0;
+  let truncated = false;
+
+  return {
+    append(chunk: Buffer): void {
+      if (chunk.byteLength === 0) return;
+
+      if (chunk.byteLength >= maxBytes) {
+        // Copy only the retained tail so an oversized chunk can be GC'd.
+        chunks = [Buffer.from(chunk.subarray(chunk.byteLength - maxBytes))];
+        totalBytes = maxBytes;
+        truncated = true;
+        return;
+      }
+
+      chunks.push(chunk);
+      totalBytes += chunk.byteLength;
+
+      while (totalBytes > maxBytes) {
+        truncated = true;
+        const overflow = totalBytes - maxBytes;
+        const head = chunks[0];
+        if (!head) break;
+
+        if (head.byteLength <= overflow) {
+          chunks.shift();
+          totalBytes -= head.byteLength;
+        } else {
+          chunks[0] = Buffer.from(head.subarray(overflow));
+          totalBytes -= overflow;
+        }
+      }
+    },
+
+    toString(): string {
+      const combined = Buffer.concat(chunks, totalBytes);
+      let start = 0;
+      if (truncated) {
+        // Skip any partial UTF-8 continuation bytes left at the truncation boundary.
+        while (start < combined.byteLength && (combined[start]! & 0xc0) === 0x80) {
+          start++;
+        }
+      }
+      const text = combined.subarray(start).toString("utf8");
+      if (!truncated) return text;
+      return `[...output truncated to last ${maxBytes} bytes...]\n${text}`;
+    },
+
+    isTruncated(): boolean {
+      return truncated;
+    },
+  };
 }
 
 /**
@@ -297,10 +365,19 @@ export async function runIsolatedEval(params: IsolatedEvalParams): Promise<EvalR
     evalCommand,
     workspaceDir,
     artifactPaths,
-    timeoutMs = DEFAULT_TIMEOUT_MS,
     env,
     evalHarnessDir,
   } = params;
+  const timeoutMs =
+    typeof params.timeoutMs === "number" && Number.isFinite(params.timeoutMs) && params.timeoutMs > 0
+      ? params.timeoutMs
+      : DEFAULT_TIMEOUT_MS;
+  const maxOutputBytes =
+    typeof params.maxOutputBytes === "number" &&
+    Number.isFinite(params.maxOutputBytes) &&
+    params.maxOutputBytes > 0
+      ? Math.floor(params.maxOutputBytes)
+      : DEFAULT_MAX_OUTPUT_BYTES;
 
   const tmpBase = process.env.TMPDIR || "/tmp";
   let evalDir: string | null = null;
@@ -397,8 +474,8 @@ export async function runIsolatedEval(params: IsolatedEvalParams): Promise<EvalR
       exitCode: number;
       timedOut: boolean;
     }>((resolve) => {
-      let stdout = "";
-      let stderr = "";
+      const stdoutBuf = createTailBuffer(maxOutputBytes);
+      const stderrBuf = createTailBuffer(maxOutputBytes);
       let timedOut = false;
       let settled = false;
       let killTimer: ReturnType<typeof setTimeout> | null = null;
@@ -440,11 +517,11 @@ export async function runIsolatedEval(params: IsolatedEvalParams): Promise<EvalR
       }, timeoutMs);
 
       child.stdout.on("data", (chunk: Buffer) => {
-        stdout += chunk.toString("utf8");
+        stdoutBuf.append(chunk);
       });
 
       child.stderr.on("data", (chunk: Buffer) => {
-        stderr += chunk.toString("utf8");
+        stderrBuf.append(chunk);
       });
 
       const finish = (exitCode: number) => {
@@ -452,11 +529,16 @@ export async function runIsolatedEval(params: IsolatedEvalParams): Promise<EvalR
         settled = true;
         clearTimeout(timer);
         if (killTimer) clearTimeout(killTimer);
-        resolve({ stdout, stderr, exitCode, timedOut });
+        resolve({
+          stdout: stdoutBuf.toString(),
+          stderr: stderrBuf.toString(),
+          exitCode,
+          timedOut,
+        });
       };
 
       child.on("error", (err) => {
-        stderr += (stderr ? "\n" : "") + err.message;
+        stderrBuf.append(Buffer.from(`\n${err.message}`, "utf8"));
         finish(-1);
       });
 

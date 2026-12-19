@@ -21,6 +21,8 @@ export interface RelaySwarmConfig {
   backtrackProb: number;
   topK: number;
   legTimeoutMs: number;
+  /** Optional delay (ms) holding workers 1..K-1 behind worker 0 for prompt-cache warmup (default 0, range 0..300_000). */
+  spawnHoldMs?: number;
   legBudgetUsd: number;
   globalBudgetUsd: number;
   maxTotalLegs: number;

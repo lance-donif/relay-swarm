@@ -2,22 +2,32 @@ import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import {
   ArtifactStore,
+  DEFAULT_CONFIG,
   HeuristicStallJudge,
+  MAX_SPAWN_HOLD_MS,
   ModelStallJudge,
   RelayLogger,
   RelaySwarmScheduler,
+  createCliJudgeBackend,
+  deserializeConfig,
   generateTarget,
+  loadConfig,
   runIsolatedEval,
+  saveConfig,
+  serializeConfig,
+  validateConfig,
+  type ArtifactSnapshot,
   type JudgeConfig,
   type JudgeDecision,
   type JudgeObservation,
   type LegLogEntry,
   type OptimizationDirection,
+  type RelaySwarmConfig,
 } from '../src/index.ts';
 import { parseScore } from '../src/evaluator.ts';
 import { assertProperty, resolveSeed } from '../tests/pbt-harness.ts';
@@ -850,6 +860,13 @@ async function suite6McpServer(): Promise<void> {
       });
       assert.ok(initRpc.result, 'initialize should return result');
 
+      // Round 9: tools/list must expose all 9 tools including relay_report and relay_panel
+      const listRpc = await client.request('tools/list');
+      const listedTools = ((listRpc.result as { tools?: Array<{ name: string }> })?.tools ?? []).map((t) => t.name);
+      assert.equal(listedTools.length, 9, `Expected 9 MCP tools, got ${listedTools.length}: ${listedTools.join(', ')}`);
+      assert.ok(listedTools.includes('relay_report'), 'Expected relay_report in MCP tools/list');
+      assert.ok(listedTools.includes('relay_panel'), 'Expected relay_panel in MCP tools/list');
+
       // Initialize relay-swarm
       const initRes = await client.callTool<{
         initialized?: boolean;
@@ -881,6 +898,15 @@ async function suite6McpServer(): Promise<void> {
         'precious user file',
         'Bug #1: external file contents must remain intact',
       );
+
+      // Round 5: relay_report inline and write: true
+      const reportInline = await client.callTool<{ report?: string; reportPath?: string | null }>('relay_report', {});
+      assert.ok(typeof reportInline.report === 'string' && reportInline.report.includes('# Relay Swarm Run Report'));
+      const reportWritten = await client.callTool<{ report?: string; reportPath?: string | null }>('relay_report', {
+        write: true,
+      });
+      assert.ok(typeof reportWritten.reportPath === 'string' && fs.existsSync(reportWritten.reportPath));
+      assert.equal(fs.readFileSync(reportWritten.reportPath, 'utf8'), reportWritten.report);
 
       // Bug #10: non-object JSON line (`null`) returns JSON-RPC -32600 Invalid Request.
       const nullResp = await client.sendRaw('null', true);
@@ -934,6 +960,348 @@ async function suite6McpServer(): Promise<void> {
   });
 }
 
+// ============================================================================
+// Suite 7: Rounds 1–8 Capabilities
+// ============================================================================
+async function suite7Rounds1To8(): Promise<void> {
+  await runCheck('Round1', 'evaluator maxOutputBytes tail-buffer + invalid timeoutMs fallback', async () => {
+    const tmp = makeTempDir('r1-eval');
+    try {
+      const ws = path.join(tmp, 'ws');
+      fs.mkdirSync(ws, { recursive: true });
+      fs.writeFileSync(path.join(ws, 'main.txt'), 'ok\n');
+
+      const resEq = await runIsolatedEval({
+        evalCommand: 'node -e "process.stdout.write(\'SCORE=1\\n\' + \'x\'.repeat(4000) + \'\\nSCORE=77.5\\n\');"',
+        workspaceDir: ws,
+        artifactPaths: ['main.txt'],
+        maxOutputBytes: 256,
+        timeoutMs: 5000,
+      });
+      assert.equal(resEq.exitCode, 0);
+      assert.equal(resEq.score, 77.5);
+      assert.ok(resEq.rawOutput.includes('[...output truncated to last 256 bytes...]'));
+
+      const resJson = await runIsolatedEval({
+        evalCommand: 'node -e "process.stdout.write(\'{\\"score\\":1}\\n\' + \'y\'.repeat(4000) + \'\\n{\\"score\\":91.25}\\n\');"',
+        workspaceDir: ws,
+        artifactPaths: ['main.txt'],
+        maxOutputBytes: 256,
+        timeoutMs: 5000,
+      });
+      assert.equal(resJson.exitCode, 0);
+      assert.equal(resJson.score, 91.25);
+
+      const resBadTimeout = await runIsolatedEval({
+        evalCommand: 'echo SCORE=12.5',
+        workspaceDir: ws,
+        artifactPaths: ['main.txt'],
+        timeoutMs: -10,
+      });
+      assert.equal(resBadTimeout.exitCode, 0);
+      assert.equal(resBadTimeout.score, 12.5);
+    } finally {
+      cleanupTempDir(tmp);
+    }
+  });
+
+  await runCheck('Round2', 'pool.json.bak recovery + pruneOldSnapshots keeps bestArtifactId and Top-K', () => {
+    const tmp = makeTempDir('r2-store');
+    try {
+      const storeDir = path.join(tmp, 'store');
+      const srcDir = path.join(tmp, 'src');
+      fs.mkdirSync(srcDir, { recursive: true });
+      const store = new ArtifactStore(storeDir, 'max', 3, SEED);
+      const published: ArtifactSnapshot[] = [];
+      for (const score of [10, 50, 20, 40, 30, 60]) {
+        fs.writeFileSync(path.join(srcDir, 'artifact.txt'), `v-${score}`, 'utf8');
+        published.push(
+          store.publish({
+            legId: `leg-${score}`,
+            workerId: 0,
+            parentArtifactId: store.getBest()?.id ?? null,
+            score,
+            sourceDir: srcDir,
+            artifactPaths: ['artifact.txt'],
+          }),
+        );
+      }
+
+      const poolPath = path.join(storeDir, 'pool.json');
+      const bakPath = path.join(storeDir, 'pool.json.bak');
+      assert.ok(fs.existsSync(bakPath));
+      const bakData = JSON.parse(fs.readFileSync(bakPath, 'utf8')) as {
+        history: ArtifactSnapshot[];
+        bestArtifactId: string;
+      };
+      const origPool = fs.readFileSync(poolPath, 'utf8');
+      fs.writeFileSync(poolPath, '{corrupt', 'utf8');
+
+      const recovered = new ArtifactStore(storeDir, 'max', 3, SEED);
+      assert.equal(recovered.getBest()?.id, bakData.bestArtifactId);
+      assert.equal(recovered.getTopK(10).length, bakData.history.length);
+
+      fs.writeFileSync(poolPath, origPool, 'utf8');
+      store.reload();
+      const bestBefore = store.getBest()!;
+      const top3Ids = new Set(store.getTopK(3).map((s) => s.id));
+      const pruned = store.pruneOldSnapshots(3);
+      assert.equal(pruned, 3);
+      assert.equal(store.getBest()?.id, bestBefore.id);
+      assert.equal(store.getTopK(10).length, 3);
+      for (const snap of published) {
+        assert.equal(fs.existsSync(snap.snapshotDir), top3Ids.has(snap.id));
+      }
+      store.makeWritableForCleanup();
+    } finally {
+      cleanupTempDir(tmp);
+    }
+  });
+
+  await runCheck('Round3', 'config spawnHoldMs round-trip/bounds + target-generator 1-ULP near-y*', () => {
+    const tmp = makeTempDir('r3-cfg');
+    try {
+      const cfgPath = path.join(tmp, 'cfg.json');
+      const cfg: RelaySwarmConfig = {
+        ...DEFAULT_CONFIG,
+        evalCommand: 'echo SCORE=1',
+        artifactPaths: ['a.txt'],
+        spawnHoldMs: 250,
+        dataDir: tmp,
+      };
+      assert.equal(deserializeConfig(serializeConfig(cfg)).spawnHoldMs, 250);
+      saveConfig(cfg, cfgPath);
+      assert.equal(loadConfig(undefined, cfgPath).spawnHoldMs, 250);
+      validateConfig({ ...cfg, spawnHoldMs: 0 });
+      validateConfig({ ...cfg, spawnHoldMs: MAX_SPAWN_HOLD_MS });
+      assert.throws(() => validateConfig({ ...cfg, spawnHoldMs: -1 }), /spawnHoldMs/);
+      assert.throws(() => validateConfig({ ...cfg, spawnHoldMs: MAX_SPAWN_HOLD_MS + 1 }), /spawnHoldMs/);
+
+      const yStarMin = 1.0;
+      const minRes = generateTarget({
+        baselineScore: yStarMin + Number.EPSILON,
+        direction: 'min',
+        workerId: 0,
+        legIndex: 0,
+        totalWorkers: 1,
+        theoreticalOptimum: yStarMin,
+      });
+      assert.equal(minRes.targetScore, yStarMin);
+
+      const yStarMax = 1.0 + Number.EPSILON;
+      const maxRes = generateTarget({
+        baselineScore: 1.0,
+        direction: 'max',
+        workerId: 0,
+        legIndex: 0,
+        totalWorkers: 1,
+        theoreticalOptimum: yStarMax,
+      });
+      assert.equal(maxRes.targetScore, yStarMax);
+    } finally {
+      cleanupTempDir(tmp);
+    }
+  });
+
+  await runCheck('Round5', 'createCliJudgeBackend stdin/truncation/env/missing/timeout fallback', async () => {
+    const tmp = makeTempDir('r5-judge');
+    try {
+      const promptPath = path.join(tmp, 'prompt.txt');
+      const envPath = path.join(tmp, 'env.txt');
+      const mockPath = path.join(tmp, 'mock-judge.mjs');
+      fs.writeFileSync(
+        mockPath,
+        [
+          "import fs from 'node:fs';",
+          `fs.writeFileSync(${JSON.stringify(promptPath)}, fs.readFileSync(0, 'utf8'), 'utf8');`,
+          `fs.writeFileSync(${JSON.stringify(envPath)}, process.env.RELAY_JUDGE_PROBE ?? '', 'utf8');`,
+          "console.log(JSON.stringify({ verdict: 'continue', reason: 'cli ok', confidence: 0.9 }));",
+        ].join('\n'),
+        'utf8',
+      );
+      const obs: JudgeObservation[] = Array.from({ length: 40 }, (_, i) => ({
+        step: i,
+        score: 10 + i * 0.0001,
+        diffLines: 1,
+        isStructuralChange: false,
+        actionSummary: `row-${i} ${'z'.repeat(80)}`,
+      }));
+      const judge = createCliJudgeBackend({
+        command: process.execPath,
+        args: [mockPath],
+        maxPromptBytes: 1400,
+        timeoutMs: 5000,
+        env: { RELAY_JUDGE_PROBE: 'ok-env-99' },
+      });
+      const d = await judge.evaluate(obs, DEFAULT_JUDGE_CONFIG, 'max');
+      assert.equal(d.verdict, 'continue');
+      const captured = fs.readFileSync(promptPath, 'utf8');
+      assert.ok(Buffer.byteLength(captured, 'utf8') <= 1400);
+      assert.ok(captured.includes('Observations:'));
+      assert.ok(captured.includes('row-39'));
+      assert.ok(captured.includes('Rules:'));
+      assert.equal(fs.readFileSync(envPath, 'utf8'), 'ok-env-99');
+
+      const stagnant = makeObservations(3, 10);
+      const missingRes = await createCliJudgeBackend({ command: '/nonexistent/relay-judge' }).evaluate(
+        stagnant,
+        DEFAULT_JUDGE_CONFIG,
+        'max',
+      );
+      assert.equal(missingRes.verdict, 'stall_micro_tuning');
+
+      const slowRes = await createCliJudgeBackend({
+        command: process.execPath,
+        args: ['-e', 'setTimeout(() => {}, 5000)'],
+        timeoutMs: 120,
+      }).evaluate(stagnant, DEFAULT_JUDGE_CONFIG, 'max');
+      assert.equal(slowRes.verdict, 'stall_micro_tuning');
+    } finally {
+      cleanupTempDir(tmp);
+    }
+  });
+
+  await runCheck('Round6', 'scripts/relay-hook.mjs native Antigravity schema + legacy + anti-loop', () => {
+    const tmp = makeTempDir('r6-hook');
+    try {
+      const hookPath = path.join(PLUGIN_ROOT, 'scripts', 'relay-hook.mjs');
+      fs.writeFileSync(
+        path.join(tmp, 'pool.json'),
+        JSON.stringify({ activeLegs: [{ legId: 'l1', status: 'running' }] }),
+      );
+      const runHook = (args: string[], payload: Record<string, unknown>) => {
+        const res = spawnSync(process.execPath, [hookPath, ...args], {
+          input: JSON.stringify(payload),
+          encoding: 'utf8',
+          env: { ...process.env, RELAY_SWARM_DATA_DIR: tmp },
+        });
+        assert.equal(res.status, 0);
+        return JSON.parse(res.stdout.trim()) as Record<string, unknown>;
+      };
+
+      assert.equal(
+        runHook(['--event', 'pre-tool-use'], {
+          toolName: 'write_to_file',
+          toolInput: { TargetFile: '/tmp/.relay-swarm/snapshots/a1/f.ts' },
+        }).decision,
+        'deny',
+      );
+      assert.equal(
+        runHook(['--event', 'pre-tool-use', '--legacy-decision'], {
+          toolName: 'edit_file',
+          toolInput: { path: '/tmp/.relay-swarm/snapshots/a1/f.ts' },
+        }).decision,
+        'block',
+      );
+      assert.equal(runHook(['--event', 'stop'], { cwd: tmp }).decision, 'continue');
+      assert.equal(runHook(['--event', 'stop', '--legacy-decision'], { cwd: tmp }).decision, 'block');
+      assert.deepEqual(runHook(['--event', 'stop'], { cwd: tmp, continuationActive: true }), {});
+    } finally {
+      cleanupTempDir(tmp);
+    }
+  });
+
+  await runCheck('Round7', 'scheduler spawnHoldMs stagger + instant abort on requestStop()', async () => {
+    const tmp = makeTempDir('r7-sched');
+    try {
+      const dataDir = path.join(tmp, 'stagger');
+      const store = new ArtifactStore(path.join(dataDir, 'store'), 'max', 3, SEED);
+      const logger = new RelayLogger(dataDir);
+      const scheduler = new RelaySwarmScheduler(
+        {
+          evalCommand: 'echo SCORE=1',
+          artifactPaths: ['a.txt'],
+          direction: 'max',
+          concurrency: 2,
+          spawnHoldMs: 120,
+          maxTotalLegs: 2,
+          legBudgetUsd: 1,
+          globalBudgetUsd: 10,
+          legTimeoutMs: 5000,
+          dataDir,
+        },
+        store,
+        logger,
+      );
+      const starts: Record<number, number> = {};
+      const t0 = Date.now();
+      await scheduler.runSwarm(async (ctx) => {
+        if (starts[ctx.workerId] === undefined) starts[ctx.workerId] = Date.now() - t0;
+        fs.writeFileSync(path.join(ctx.workspaceDir, 'a.txt'), 'ok');
+        await new Promise((resolve) => setTimeout(resolve, 180));
+        return { costUsd: 0.1 };
+      });
+      assert.ok((starts[1] ?? 0) - (starts[0] ?? 0) >= 80, `Expected stagger >= 80ms, got ${JSON.stringify(starts)}`);
+
+      const abortDir = path.join(tmp, 'abort');
+      const abortStore = new ArtifactStore(path.join(abortDir, 'store'), 'max', 3, SEED);
+      const abortLogger = new RelayLogger(abortDir);
+      const abortScheduler = new RelaySwarmScheduler(
+        {
+          evalCommand: 'echo SCORE=1',
+          artifactPaths: ['a.txt'],
+          direction: 'max',
+          concurrency: 2,
+          spawnHoldMs: 5000,
+          maxTotalLegs: 4,
+          legBudgetUsd: 1,
+          globalBudgetUsd: 10,
+          legTimeoutMs: 5000,
+          dataDir: abortDir,
+        },
+        abortStore,
+        abortLogger,
+      );
+      const ta = Date.now();
+      const abortRes = await abortScheduler.runSwarm(async (ctx, signal) => {
+        fs.writeFileSync(path.join(ctx.workspaceDir, 'a.txt'), 'ok');
+        abortScheduler.requestStop('halt_hold');
+        await new Promise<void>((resolve) => {
+          if (signal.aborted) return resolve();
+          signal.addEventListener('abort', () => resolve(), { once: true });
+        });
+        return { costUsd: 0.1 };
+      });
+      assert.ok(Date.now() - ta < 1000);
+      assert.equal(abortRes.stoppedReason, 'stopped');
+    } finally {
+      cleanupTempDir(tmp);
+    }
+  });
+
+  await runCheck('Round8', 'logger getScalingMetrics (empty/zero/odd/even) + generateMarkdownReport', () => {
+    const tmp = makeTempDir('r8-logger');
+    try {
+      const empty = new RelayLogger(path.join(tmp, 'empty')).getScalingMetrics('max');
+      assert.equal(empty.totalLegs, 0);
+      assert.equal(empty.costPerImprovementUsd, null);
+      assert.equal(empty.totalDelta, null);
+
+      const zeroLogger = new RelayLogger(path.join(tmp, 'zero'));
+      zeroLogger.append(makeLogEntry({ legId: 'z1', legIndex: 0, finalScore: 10, improved: false, wiped: true, costUsd: 1, durationMs: 200 }));
+      zeroLogger.append(makeLogEntry({ legId: 'z2', legIndex: 1, finalScore: 10, improved: false, wiped: false, costUsd: 1, durationMs: 400 }));
+      const zero = zeroLogger.getScalingMetrics('max');
+      assert.equal(zero.costPerImprovementUsd, null);
+      assert.equal(zero.medianDurationMs, 300);
+
+      const oddLogger = new RelayLogger(path.join(tmp, 'odd'));
+      oddLogger.append(makeLogEntry({ legId: 'o1', legIndex: 0, finalScore: 12, improved: true, costUsd: 1, durationMs: 100 }));
+      oddLogger.append(makeLogEntry({ legId: 'o2', legIndex: 1, finalScore: 12, improved: false, wiped: true, costUsd: 2, durationMs: 900 }));
+      oddLogger.append(makeLogEntry({ legId: 'o3', legIndex: 2, finalScore: 20, improved: true, costUsd: 3, durationMs: 300 }));
+      const odd = oddLogger.getScalingMetrics('max');
+      assert.equal(odd.medianDurationMs, 300);
+      assert.equal(odd.costPerImprovementUsd, 3);
+      assert.equal(odd.totalDelta, 10);
+      const md = oddLogger.generateMarkdownReport('max');
+      assert.ok(md.includes('Rates (Breakthrough / Wipe):'));
+      assert.ok(md.includes('cost/improvement: $3.0000'));
+      assert.ok(md.includes('Duration (Total / Median):'));
+    } finally {
+      cleanupTempDir(tmp);
+    }
+  });
+}
+
 async function main(): Promise<void> {
   console.log(`relay-swarm dynamic verification (PBT_SEED=${SEED}, 0x${SEED.toString(16)})`);
   await suite1Pbt();
@@ -942,6 +1310,7 @@ async function main(): Promise<void> {
   await suite4Scheduler();
   await suite5Logger();
   await suite6McpServer();
+  await suite7Rounds1To8();
 
   const totalDurationMs = Date.now() - START_MS;
   console.log(

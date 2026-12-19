@@ -1,6 +1,0 @@
-node_modules/
-.relay-swarm/
-__pycache__/
-*.log
-.DS_Store
-GEMINI.md

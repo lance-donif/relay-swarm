@@ -49,15 +49,69 @@ function zeroBaselineStep(aggressiveness: number): number {
 }
 
 /**
+ * Computes a target strictly moving from `baselineScore` toward
+ * `theoreticalOptimum` without crossing `y*`, and never returning
+ * `baselineScore` when a finite gap exists. If no IEEE 754 float lies strictly
+ * between the two (1-ULP adjacent), returns `theoreticalOptimum` directly so
+ * the target still advances without crossing `y*`.
+ */
+function computeBoundedTarget(
+  baselineScore: number,
+  theoreticalOptimum: number,
+  aggressiveness: number,
+  direction: OptimizationDirection,
+): number {
+  const isMin = direction === 'min';
+  const rawGap = isMin
+    ? baselineScore - theoreticalOptimum
+    : theoreticalOptimum - baselineScore;
+
+  // Overflow-safe step computation when baseline and y* have extreme opposite signs.
+  const candidate = Number.isFinite(rawGap)
+    ? isMin
+      ? baselineScore - rawGap * aggressiveness
+      : baselineScore + rawGap * aggressiveness
+    : (() => {
+        const halfGap = isMin
+          ? baselineScore * 0.5 - theoreticalOptimum * 0.5
+          : theoreticalOptimum * 0.5 - baselineScore * 0.5;
+        return isMin
+          ? baselineScore - 2 * halfGap * aggressiveness
+          : baselineScore + 2 * halfGap * aggressiveness;
+      })();
+
+  const strictlyInside = (v: number): boolean =>
+    Number.isFinite(v) &&
+    (isMin
+      ? v < baselineScore && v > theoreticalOptimum
+      : v > baselineScore && v < theoreticalOptimum);
+
+  if (strictlyInside(candidate)) {
+    return candidate;
+  }
+
+  // Fallback to midpoint (overflow-safe) when step rounds to a boundary.
+  const mid = baselineScore * 0.5 + theoreticalOptimum * 0.5;
+  if (strictlyInside(mid)) {
+    return mid;
+  }
+
+  // No strictly interior float (1-ULP adjacent): target y* itself without crossing.
+  return theoreticalOptimum;
+}
+
+/**
  * Generates an aggressive, direction-aware target score for a worker leg.
  *
  * Invariants guaranteed:
  * - For `direction === 'min'`: `targetScore < baselineScore`, and when
  *   `theoreticalOptimum !== undefined && baselineScore > theoreticalOptimum`,
- *   `targetScore > theoreticalOptimum`.
+ *   `targetScore >= theoreticalOptimum` (strictly greater whenever a float
+ *   exists strictly between them).
  * - For `direction === 'max'`: `targetScore > baselineScore`, and when
  *   `theoreticalOptimum !== undefined && baselineScore < theoreticalOptimum`,
- *   `targetScore < theoreticalOptimum`.
+ *   `targetScore <= theoreticalOptimum` (strictly less whenever a float
+ *   exists strictly between them).
  * - Handles `baselineScore === 0` cleanly without collapsing to `0`.
  */
 export function generateTarget(params: {
@@ -114,16 +168,12 @@ export function generateTarget(params: {
 
   if (direction === 'min') {
     if (theoreticalOptimum !== undefined && baselineScore > theoreticalOptimum) {
-      const gap = baselineScore - theoreticalOptimum;
-      const step = gap * aggressiveness;
-      targetScore = baselineScore - step;
-      // Guard against floating-point collapse at either boundary.
-      if (targetScore <= theoreticalOptimum) {
-        targetScore = theoreticalOptimum + gap * 0.5;
-      }
-      if (targetScore >= baselineScore) {
-        targetScore = baselineScore - gap * 0.5;
-      }
+      targetScore = computeBoundedTarget(
+        baselineScore,
+        theoreticalOptimum,
+        aggressiveness,
+        direction,
+      );
       rationale = `min ${profile} (${(aggressiveness * 100).toFixed(1)}% of gap to y*=${theoreticalOptimum})`;
     } else {
       const magnitude =
@@ -138,15 +188,12 @@ export function generateTarget(params: {
     }
   } else {
     if (theoreticalOptimum !== undefined && baselineScore < theoreticalOptimum) {
-      const gap = theoreticalOptimum - baselineScore;
-      const step = gap * aggressiveness;
-      targetScore = baselineScore + step;
-      if (targetScore >= theoreticalOptimum) {
-        targetScore = theoreticalOptimum - gap * 0.5;
-      }
-      if (targetScore <= baselineScore) {
-        targetScore = baselineScore + gap * 0.5;
-      }
+      targetScore = computeBoundedTarget(
+        baselineScore,
+        theoreticalOptimum,
+        aggressiveness,
+        direction,
+      );
       rationale = `max ${profile} (${(aggressiveness * 100).toFixed(1)}% of gap to y*=${theoreticalOptimum})`;
     } else {
       const magnitude =

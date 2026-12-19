@@ -7,15 +7,22 @@
     "test": "bun test",
     "mcp": "bun run src/mcp-server.ts",
     "typecheck": "tsc --noEmit",
-    "verify:dynamic": "bun run ./scripts/verify-dynamic.ts"
+    "verify:dynamic": "bun run ./scripts/verify-dynamic.ts",
+    "verify:quint": "bash ./scripts/verify-quint.sh",
+    "verify:z3": "node ./scripts/verify-z3.ts",
+    "verify:lemmascript": "bun run ./scripts/verify-lemmascript.ts",
+    "verify:formal": "npm run verify:quint && npm run verify:z3 && npm run verify:lemmascript"
   },
   "engines": {
     "bun": ">=1.0.0",
     "node": ">=18.0.0"
   },
   "devDependencies": {
+    "@informalsystems/quint": "^0.35.0",
     "@types/bun": "^1.5.0",
     "@types/node": "^26.6.12",
-    "typescript": "^7.1.2"
+    "lemmascript": "^0.6.23",
+    "typescript": "^7.1.2",
+    "z3-solver": "^5.5.0"
   }
 }

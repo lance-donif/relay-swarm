@@ -1,22 +1,157 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none" role="img" aria-label="Relay Swarm logo">
-  <!-- Outer relay track (~10% transparent padding: artwork inside 14..114) -->
-  <circle cx="64" cy="64" r="46" stroke="#64748B" stroke-opacity="0.35" stroke-width="4" stroke-dasharray="10 8" stroke-linecap="round"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none" role="img" aria-label="Relay Swarm Queen Bee logo">
+  <defs>
+    <linearGradient id="hexBg" x1="20" y1="18" x2="108" y2="110" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E2430"/>
+      <stop offset="100%" stop-color="#0E1218"/>
+    </linearGradient>
+    <linearGradient id="hexBorder" x1="12" y1="19" x2="116" y2="109" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.72"/>
+      <stop offset="50%" stop-color="#475569" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#B45309" stop-opacity="0.78"/>
+    </linearGradient>
+    <clipPath id="hexClip">
+      <polygon points="116,64 90,19 38,19 12,64 38,109 90,109"/>
+    </clipPath>
+  </defs>
 
-  <!-- Parallel relay leg paths converging onto center clean artifact -->
-  <path d="M24 38 C36 38, 44 46, 52 56" stroke="#0EA5E9" stroke-width="5.5" stroke-linecap="round"/>
-  <path d="M24 90 C36 90, 44 82, 52 72" stroke="#6366F1" stroke-width="5.5" stroke-linecap="round"/>
-  <path d="M64 16 C64 30, 64 40, 64 48" stroke="#14B8A6" stroke-width="5.5" stroke-linecap="round"/>
+  <!-- Flat-top dark honeycomb hexagon tile (~10% padding: artwork within 12..116) -->
+  <polygon points="116,64 90,19 38,19 12,64 38,109 90,109" fill="url(#hexBg)" stroke="url(#hexBorder)" stroke-width="3" stroke-linejoin="round"/>
 
-  <!-- Outgoing promoted relay handoff -->
-  <path d="M78 64 L106 64" stroke="#F59E0B" stroke-width="5.5" stroke-linecap="round"/>
-  <path d="M97 54 L108 64 L97 74" stroke="#F59E0B" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Subtle inner rim for depth -->
+  <polygon points="110,64 87,24 41,24 18,64 41,104 87,104" fill="none" stroke="#334155" stroke-opacity="0.45" stroke-width="1"/>
 
-  <!-- Worker leg start nodes -->
-  <circle cx="22" cy="38" r="7" fill="#0EA5E9"/>
-  <circle cx="22" cy="90" r="7" fill="#6366F1"/>
-  <circle cx="64" cy="18" r="7" fill="#14B8A6"/>
+  <!-- Subtle honeycomb grid clipped to hex tile -->
+  <g clip-path="url(#hexClip)" stroke="#94A3B8" stroke-opacity="0.14" stroke-width="1.25" fill="none">
+    <polygon points="50,24 40,41 20,41 10,24 20,7 40,7"/>
+    <polygon points="84,24 74,41 54,41 44,24 54,7 74,7"/>
+    <polygon points="118,24 108,41 88,41 78,24 88,7 108,7"/>
+    <polygon points="33,53 23,70 3,70 -7,53 3,36 23,36"/>
+    <polygon points="67,53 57,70 37,70 27,53 37,36 57,36"/>
+    <polygon points="101,53 91,70 71,70 61,53 71,36 91,36"/>
+    <polygon points="135,53 125,70 105,70 95,53 105,36 125,36"/>
+    <polygon points="50,82 40,99 20,99 10,82 20,65 40,65"/>
+    <polygon points="84,82 74,99 54,99 44,82 54,65 74,65"/>
+    <polygon points="118,82 108,99 88,99 78,82 88,65 108,65"/>
+    <polygon points="67,111 57,128 37,128 27,111 37,94 57,94"/>
+    <polygon points="101,111 91,128 71,128 61,111 71,94 91,94"/>
+  </g>
 
-  <!-- Central clean artifact hexagon -->
-  <polygon points="64,46 80,55 80,73 64,82 48,73 48,55" fill="#1E293B" fill-opacity="0.88" stroke="#38BDF8" stroke-width="3.5" stroke-linejoin="round"/>
-  <circle cx="64" cy="64" r="6" fill="#F8FAFC"/>
+  <!-- Subtle warm ambient glow behind the Queen Bee -->
+  <ellipse cx="64" cy="68" rx="30" ry="22" fill="#F59E0B" fill-opacity="0.14"/>
+
+  <!-- Soft grounded shadow beneath the Queen Bee -->
+  <rect x="44" y="96" width="40" height="5" fill="#05070A" fill-opacity="0.55" shape-rendering="crispEdges"/>
+
+  <!-- Crisp 16x16 pixel-art Queen Bee (5px per pixel, origin at x=24, y=30) -->
+  <g shape-rendering="crispEdges" transform="translate(24, 30)">
+    <!-- Row 1: Crown tips -->
+    <rect x="20" y="5" width="5" height="5" fill="#FEF08A"/>
+    <rect x="30" y="5" width="5" height="5" fill="#FEF08A"/>
+    <rect x="40" y="5" width="5" height="5" fill="#FEF08A"/>
+
+    <!-- Row 2: Crown band + ruby jewel -->
+    <rect x="20" y="10" width="5" height="5" fill="#F59E0B"/>
+    <rect x="25" y="10" width="5" height="5" fill="#EF4444"/>
+    <rect x="30" y="10" width="5" height="5" fill="#D97706"/>
+    <rect x="35" y="10" width="5" height="5" fill="#F59E0B"/>
+    <rect x="40" y="10" width="5" height="5" fill="#D97706"/>
+
+    <!-- Row 3: Crown base + upper wing edge -->
+    <rect x="20" y="15" width="5" height="5" fill="#1C1410"/>
+    <rect x="25" y="15" width="5" height="5" fill="#FBBF24"/>
+    <rect x="30" y="15" width="5" height="5" fill="#D97706"/>
+    <rect x="35" y="15" width="5" height="5" fill="#FBBF24"/>
+    <rect x="40" y="15" width="5" height="5" fill="#1C1410"/>
+    <rect x="50" y="15" width="15" height="5" fill="#F8FAFC"/>
+
+    <!-- Row 4: Top of head + bright pixel wings -->
+    <rect x="15" y="20" width="10" height="5" fill="#1C1410"/>
+    <rect x="25" y="20" width="15" height="5" fill="#FDE68A"/>
+    <rect x="40" y="20" width="5" height="5" fill="#1C1410"/>
+    <rect x="45" y="20" width="5" height="5" fill="#F8FAFC"/>
+    <rect x="50" y="20" width="10" height="5" fill="#BAE6FD"/>
+    <rect x="60" y="20" width="10" height="5" fill="#F8FAFC"/>
+
+    <!-- Row 5: Forehead + mid wings -->
+    <rect x="10" y="25" width="5" height="5" fill="#1C1410"/>
+    <rect x="15" y="25" width="5" height="5" fill="#FDE68A"/>
+    <rect x="20" y="25" width="15" height="5" fill="#FBBF24"/>
+    <rect x="35" y="25" width="10" height="5" fill="#1C1410"/>
+    <rect x="45" y="25" width="10" height="5" fill="#F8FAFC"/>
+    <rect x="55" y="25" width="10" height="5" fill="#7DD3FC"/>
+    <rect x="65" y="25" width="5" height="5" fill="#F8FAFC"/>
+    <rect x="70" y="25" width="5" height="5" fill="#1C1410"/>
+
+    <!-- Row 6: Expressive eye with white glint + first stripe + wing tip -->
+    <rect x="10" y="30" width="5" height="5" fill="#1C1410"/>
+    <rect x="15" y="30" width="5" height="5" fill="#FBBF24"/>
+    <rect x="20" y="30" width="5" height="5" fill="#0F172A"/>
+    <rect x="25" y="30" width="5" height="5" fill="#FFFFFF"/>
+    <rect x="30" y="30" width="5" height="5" fill="#FBBF24"/>
+    <rect x="35" y="30" width="5" height="5" fill="#2D1B10"/>
+    <rect x="40" y="30" width="5" height="5" fill="#1C1410"/>
+    <rect x="50" y="30" width="5" height="5" fill="#1C1410"/>
+    <rect x="55" y="30" width="10" height="5" fill="#BAE6FD"/>
+    <rect x="65" y="30" width="5" height="5" fill="#1C1410"/>
+
+    <!-- Row 7: Lower eye + golden thorax + first stripe -->
+    <rect x="5" y="35" width="5" height="5" fill="#1C1410"/>
+    <rect x="10" y="35" width="5" height="5" fill="#FDE68A"/>
+    <rect x="15" y="35" width="5" height="5" fill="#FBBF24"/>
+    <rect x="20" y="35" width="10" height="5" fill="#0F172A"/>
+    <rect x="30" y="35" width="5" height="5" fill="#FBBF24"/>
+    <rect x="35" y="35" width="5" height="5" fill="#2D1B10"/>
+    <rect x="40" y="35" width="10" height="5" fill="#FBBF24"/>
+    <rect x="50" y="35" width="15" height="5" fill="#1C1410"/>
+
+    <!-- Row 8: Cheek blush + golden amber stripes -->
+    <rect x="5" y="40" width="5" height="5" fill="#1C1410"/>
+    <rect x="10" y="40" width="10" height="5" fill="#FBBF24"/>
+    <rect x="20" y="40" width="5" height="5" fill="#FB923C"/>
+    <rect x="25" y="40" width="5" height="5" fill="#FBBF24"/>
+    <rect x="30" y="40" width="5" height="5" fill="#D97706"/>
+    <rect x="35" y="40" width="5" height="5" fill="#2D1B10"/>
+    <rect x="40" y="40" width="10" height="5" fill="#FBBF24"/>
+    <rect x="50" y="40" width="5" height="5" fill="#2D1B10"/>
+    <rect x="55" y="40" width="5" height="5" fill="#D97706"/>
+    <rect x="60" y="40" width="5" height="5" fill="#1C1410"/>
+
+    <!-- Row 9: Warm shaded abdomen + stripes + tail -->
+    <rect x="5" y="45" width="5" height="5" fill="#1C1410"/>
+    <rect x="10" y="45" width="5" height="5" fill="#FBBF24"/>
+    <rect x="15" y="45" width="5" height="5" fill="#D97706"/>
+    <rect x="20" y="45" width="5" height="5" fill="#FBBF24"/>
+    <rect x="25" y="45" width="5" height="5" fill="#D97706"/>
+    <rect x="30" y="45" width="5" height="5" fill="#2D1B10"/>
+    <rect x="35" y="45" width="5" height="5" fill="#D97706"/>
+    <rect x="40" y="45" width="5" height="5" fill="#F59E0B"/>
+    <rect x="45" y="45" width="5" height="5" fill="#D97706"/>
+    <rect x="50" y="45" width="5" height="5" fill="#2D1B10"/>
+    <rect x="55" y="45" width="10" height="5" fill="#92400E"/>
+    <rect x="65" y="45" width="5" height="5" fill="#1C1410"/>
+
+    <!-- Row 10: Underbelly + stinger -->
+    <rect x="10" y="50" width="5" height="5" fill="#1C1410"/>
+    <rect x="15" y="50" width="15" height="5" fill="#D97706"/>
+    <rect x="30" y="50" width="5" height="5" fill="#2D1B10"/>
+    <rect x="35" y="50" width="15" height="5" fill="#B45309"/>
+    <rect x="50" y="50" width="5" height="5" fill="#2D1B10"/>
+    <rect x="55" y="50" width="5" height="5" fill="#92400E"/>
+    <rect x="60" y="50" width="15" height="5" fill="#1C1410"/>
+
+    <!-- Row 11: Lower outline -->
+    <rect x="15" y="55" width="10" height="5" fill="#1C1410"/>
+    <rect x="25" y="55" width="5" height="5" fill="#92400E"/>
+    <rect x="30" y="55" width="5" height="5" fill="#2D1B10"/>
+    <rect x="35" y="55" width="10" height="5" fill="#1C1410"/>
+    <rect x="45" y="55" width="5" height="5" fill="#92400E"/>
+    <rect x="50" y="55" width="5" height="5" fill="#2D1B10"/>
+    <rect x="55" y="55" width="5" height="5" fill="#1C1410"/>
+
+    <!-- Row 12: Tiny pixel legs -->
+    <rect x="20" y="60" width="5" height="5" fill="#1C1410"/>
+    <rect x="30" y="60" width="5" height="5" fill="#1C1410"/>
+    <rect x="45" y="60" width="5" height="5" fill="#1C1410"/>
+    <rect x="55" y="60" width="5" height="5" fill="#1C1410"/>
+  </g>
 </svg>

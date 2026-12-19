@@ -10,6 +10,10 @@
        `run_preserves_guardrails`, `stopped_never_admits`)
     4. Peer-chat isolation (`peer_chat_disabled_empty`)
     5. Workspace wipe containment (`wipe_requires_ownership`, `wipe_implies_owned`)
+    6. Snapshot pruning preserves global best (`prune_preserves_best`, `prune_preserves_kept`,
+       `prune_subset`)
+    7. Bounded target stepping validity (`bounded_target_valid_min`, `bounded_target_valid_max`,
+       `bounded_target_valid`)
 -/
 
 namespace RelaySwarm
@@ -236,5 +240,79 @@ theorem wipe_implies_owned (isRecorded isInsideWorkspaces : Bool)
     (h : canWipe isRecorded isInsideWorkspaces = true) :
     isRecorded = true ∨ isInsideWorkspaces = true := by
   cases isRecorded <;> cases isInsideWorkspaces <;> simp [canWipe] at h ⊢
+
+/-! ## 6. Snapshot Pruning Preserves Global Best -/
+
+/-- Prune a snapshot pool while unconditionally retaining `bestId` and any id in `keep`. -/
+def prunePool (keep : List Nat) (bestId : Nat) (pool : List Nat) : List Nat :=
+  pool.filter (fun id => id == bestId || keep.contains id)
+
+/-- Pruning old snapshots can never drop the global best snapshot. -/
+theorem prune_preserves_best (keep : List Nat) (bestId : Nat) (pool : List Nat)
+    (hMem : bestId ∈ pool) :
+    bestId ∈ prunePool keep bestId pool := by
+  unfold prunePool
+  rw [List.mem_filter]
+  exact ⟨hMem, by simp⟩
+
+/-- Pruning also retains every snapshot explicitly listed in `keep`. -/
+theorem prune_preserves_kept (keep : List Nat) (bestId id : Nat) (pool : List Nat)
+    (hMem : id ∈ pool) (hKeep : id ∈ keep) :
+    id ∈ prunePool keep bestId pool := by
+  unfold prunePool
+  rw [List.mem_filter]
+  exact ⟨hMem, by simp [hKeep]⟩
+
+/-- Pruning never introduces snapshots that were not already in `pool`. -/
+theorem prune_subset (keep : List Nat) (bestId id : Nat) (pool : List Nat)
+    (hMem : id ∈ prunePool keep bestId pool) :
+    id ∈ pool := by
+  unfold prunePool at hMem
+  exact (List.mem_filter.mp hMem).1
+
+/-! ## 7. Bounded Target Stepping Validity -/
+
+/-- Discrete step from `base` toward a minimization optimum `yStar` by at most `delta`. -/
+def stepTowardMin (base yStar delta : Int) : Int :=
+  if base - delta < yStar then yStar else base - delta
+
+/-- Discrete step from `base` toward a maximization optimum `yStar` by at most `delta`. -/
+def stepTowardMax (base yStar delta : Int) : Int :=
+  if base + delta > yStar then yStar else base + delta
+
+/-- Under minimization, stepping from `base > yStar` by `delta > 0` strictly improves
+    without crossing `yStar`. -/
+theorem bounded_target_valid_min (base yStar delta : Int)
+    (hLt : yStar < base) (hDelta : delta > 0) :
+    yStar ≤ stepTowardMin base yStar delta ∧ stepTowardMin base yStar delta < base := by
+  unfold stepTowardMin
+  split
+  · exact ⟨Int.le_refl yStar, hLt⟩
+  · rename_i hGe
+    refine ⟨?_, ?_⟩
+    · omega
+    · omega
+
+/-- Under maximization, stepping from `base < yStar` by `delta > 0` strictly improves
+    without crossing `yStar`. -/
+theorem bounded_target_valid_max (base yStar delta : Int)
+    (hLt : base < yStar) (hDelta : delta > 0) :
+    base < stepTowardMax base yStar delta ∧ stepTowardMax base yStar delta ≤ yStar := by
+  unfold stepTowardMax
+  split
+  · exact ⟨hLt, Int.le_refl yStar⟩
+  · rename_i hLe
+    refine ⟨?_, ?_⟩
+    · omega
+    · omega
+
+/-- Unified bounded target validity across both optimization directions. -/
+theorem bounded_target_valid (dir : Direction) (base yStar delta : Int) (hDelta : delta > 0) :
+    match dir with
+    | .min => yStar < base → yStar ≤ stepTowardMin base yStar delta ∧ stepTowardMin base yStar delta < base
+    | .max => base < yStar → base < stepTowardMax base yStar delta ∧ stepTowardMax base yStar delta ≤ yStar := by
+  cases dir
+  · intro hLt; exact bounded_target_valid_min base yStar delta hLt hDelta
+  · intro hLt; exact bounded_target_valid_max base yStar delta hLt hDelta
 
 end RelaySwarm

@@ -78,6 +78,26 @@ function readArtifactFiles(rootDir: string, artifactPaths: string[]): Record<str
   return files;
 }
 
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) {
+    return Promise.resolve(false);
+  }
+  if (ms <= 0) {
+    return Promise.resolve(true);
+  }
+  return new Promise<boolean>((resolve) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export interface WorkerContext {
   legId: string;
   workerId: number;
@@ -586,11 +606,28 @@ export class RelaySwarmScheduler {
 
   public async runSwarm(runner: WorkerRunner): Promise<SwarmRunResult> {
     const concurrency = Math.max(1, Math.floor(this.config.concurrency));
+    const spawnHoldMs = Math.max(0, this.config.spawnHoldMs ?? 0);
     const legs: LegLogEntry[] = [];
     let stoppedReason: SwarmRunResult['stoppedReason'] = 'max_legs';
     let fatalError: unknown = null;
+    const holdController = new AbortController();
+    this.activeControllers.add(holdController);
 
     const workerLoop = async (workerId: number): Promise<void> => {
+      if (concurrency > 1 && workerId > 0 && spawnHoldMs > 0) {
+        if (this.stopRequested) {
+          stoppedReason = 'stopped';
+          return;
+        }
+        const completed = await sleepAbortable(spawnHoldMs, holdController.signal);
+        if (!completed || this.stopRequested || fatalError) {
+          if (this.stopRequested) {
+            stoppedReason = 'stopped';
+          }
+          return;
+        }
+      }
+
       while (!fatalError) {
         if (this.stopRequested) {
           stoppedReason = 'stopped';
@@ -622,6 +659,9 @@ export class RelaySwarmScheduler {
           }
           fatalError = err;
           stoppedReason = 'error';
+          if (!holdController.signal.aborted) {
+            holdController.abort(err);
+          }
           break;
         }
       }
@@ -632,7 +672,18 @@ export class RelaySwarmScheduler {
       workers.push(workerLoop(i));
     }
 
-    await Promise.all(workers);
+    try {
+      await Promise.all(workers);
+    } finally {
+      this.activeControllers.delete(holdController);
+    }
+
+    try {
+      this.logger.writeMarkdownReport(this.config.direction);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`[relay-swarm] Warning: failed to write run report: ${msg}\n`);
+    }
 
     if (fatalError) {
       throw fatalError;

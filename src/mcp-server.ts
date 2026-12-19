@@ -18,6 +18,8 @@ import { generateTarget } from './target-generator.ts';
 import { runIsolatedEval } from './evaluator.ts';
 import { HeuristicStallJudge } from './judge.ts';
 import { RelayLogger, computeSimpleDiffSummary } from './logger.ts';
+import { createDemoSnapshot } from './dashboard-types.ts';
+import { readSnapshotFromDataDir, writeDashboardHtmlFile } from './dashboard-server.ts';
 
 interface JsonRpcRequest {
   jsonrpc: '2.0';
@@ -340,6 +342,7 @@ class RelayMcpServerState {
     };
     fs.mkdirSync(this.dataDir, { recursive: true });
     fs.writeFileSync(stopFlagPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+    this.tryWriteRunReport();
 
     return {
       stopped: true,
@@ -348,6 +351,14 @@ class RelayMcpServerState {
       reason,
       activeLegsCount: this.activeLegs.size,
     };
+  }
+
+  private tryWriteRunReport(): void {
+    try {
+      this.logger.writeMarkdownReport(this.config.direction);
+    } catch (err) {
+      logError(`Failed to write run report: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   public handleStatus(): unknown {
@@ -380,6 +391,87 @@ class RelayMcpServerState {
     const summary = this.logger.getSummary(this.config.direction);
 
     return { summary, trajectory, entries: sliced };
+  }
+
+  public handleReport(args: Record<string, unknown> = {}): unknown {
+    const defaultReportPath = path.join(path.dirname(this.logger.getLogPath()), 'run-report.md');
+    let reportPath: string | null = null;
+    if (args.write === true) {
+      reportPath = this.logger.writeMarkdownReport(this.config.direction);
+    } else if (fs.existsSync(defaultReportPath)) {
+      reportPath = defaultReportPath;
+    }
+    const report = this.logger.generateMarkdownReport(this.config.direction);
+
+    return { report, reportPath };
+  }
+
+  private hasPersistedPanelData(): boolean {
+    const poolPath = path.join(this.dataDir, 'pool.json');
+    if (fs.existsSync(poolPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(poolPath, 'utf8')) as { history?: unknown };
+        if (Array.isArray(parsed.history) && parsed.history.length > 0) {
+          return true;
+        }
+      } catch {
+        // Ignore corrupt/unreadable pool.json and fall through to log check
+      }
+    }
+    const logPath = this.logger.getLogPath();
+    if (fs.existsSync(logPath)) {
+      try {
+        return this.logger.readAll().length > 0;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  public handlePanel(args: Record<string, unknown> = {}): unknown {
+    const rawOutputPath = args.outputPath;
+    let targetPath = path.join(this.dataDir, 'logs', 'relay-panel.html');
+    if (rawOutputPath !== undefined) {
+      if (typeof rawOutputPath !== 'string' || !rawOutputPath.trim()) {
+        throw new Error('outputPath must be a non-empty string when provided');
+      }
+      if (rawOutputPath.includes('\0')) {
+        throw new Error('outputPath must not contain NUL bytes');
+      }
+      targetPath = path.resolve(rawOutputPath.trim());
+    }
+
+    const demo = typeof args.demo === 'boolean' ? args.demo : undefined;
+    const title = typeof args.title === 'string' && args.title.trim()
+      ? args.title.trim()
+      : undefined;
+    const goal = typeof args.goal === 'string' && args.goal.trim()
+      ? args.goal.trim()
+      : undefined;
+
+    const useDemoIfEmpty = demo ?? true;
+    const isDemo = demo === true || (useDemoIfEmpty && !this.hasPersistedPanelData());
+    const snapshot = demo === true
+      ? createDemoSnapshot()
+      : readSnapshotFromDataDir(this.dataDir, {
+          title,
+          goal,
+          direction: this.config.direction,
+          allowPeerChat: this.config.allow_peer_chat,
+          useDemoIfEmpty,
+        });
+
+    const panelPath = writeDashboardHtmlFile(targetPath, snapshot);
+
+    return {
+      panelPath,
+      title: snapshot.title,
+      totalLegs: snapshot.totalLegs,
+      promotedLegs: snapshot.promotedLegs,
+      alertsCount: snapshot.alerts.length,
+      isDemo,
+    };
   }
 
   public async handleNextLegSpec(args: Record<string, unknown>): Promise<unknown> {
@@ -522,6 +614,7 @@ class RelayMcpServerState {
         };
 
         this.logger.append(entry);
+        this.tryWriteRunReport();
         return {
           entry,
           evalResult: null,
@@ -598,6 +691,7 @@ class RelayMcpServerState {
       };
 
       this.logger.append(entry);
+      this.tryWriteRunReport();
       return { entry, evalResult, publishedArtifact };
     } finally {
       if (record) {
@@ -698,10 +792,34 @@ const TOOL_DEFINITIONS = [
       },
     },
   },
+  {
+    name: 'relay_report',
+    description: 'Return the live Markdown run report generated from RelayLogger (and its on-disk reportPath if written).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        write: { type: 'boolean', description: 'Optional: write/refresh run-report.md on disk before returning.' },
+      },
+    },
+  },
+  {
+    name: 'relay_panel',
+    description: 'Generate the standalone Swarm/Hive visual dashboard HTML file with pixel-art bee avatars (default: <dataDir>/logs/relay-panel.html).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        outputPath: { type: 'string', description: 'Optional output HTML file path (default: <dataDir>/logs/relay-panel.html).' },
+        demo: { type: 'boolean', description: 'Optional: when true, render the demo snapshot directly; when false, disable demo fallback on empty data.' },
+        title: { type: 'string', description: 'Optional dashboard title override.' },
+        goal: { type: 'string', description: 'Optional dashboard goal description override.' },
+      },
+    },
+  },
 ];
 
 export function startMcpServer(initialDataDir?: string): void {
   const state = new RelayMcpServerState(initialDataDir);
+  const inFlight = new Set<Promise<void>>();
 
   const rl = readline.createInterface({
     input: process.stdin,
@@ -777,6 +895,12 @@ export function startMcpServer(initialDataDir?: string): void {
             break;
           case 'relay_stop':
             result = state.handleStop(args);
+            break;
+          case 'relay_report':
+            result = state.handleReport(args);
+            break;
+          case 'relay_panel':
+            result = state.handlePanel(args);
             break;
           default:
             if (hasId) {
@@ -855,13 +979,22 @@ export function startMcpServer(initialDataDir?: string): void {
     }
 
     const parsed = parsedUnknown as JsonRpcRequest;
-    void handleRequest(parsed).catch((err) => {
+    const task = handleRequest(parsed).catch((err) => {
       logError(`Unhandled request error: ${err instanceof Error ? err.message : String(err)}`);
+    });
+    inFlight.add(task);
+    void task.finally(() => {
+      inFlight.delete(task);
     });
   });
 
   rl.on('close', () => {
-    process.exit(0);
+    void (async () => {
+      if (inFlight.size > 0) {
+        await Promise.allSettled([...inFlight]);
+      }
+      process.exit(0);
+    })();
   });
 
   process.on('SIGINT', () => {
