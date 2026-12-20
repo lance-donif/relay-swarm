@@ -34,10 +34,7 @@ export type {
   BeeColorway,
   RenderBeeOptions,
 } from './bee-avatars.ts';
-export {
-  createDemoSnapshot,
-  buildSnapshotFromState,
-} from './dashboard-types.ts';
+export { buildSnapshotFromState } from './dashboard-types.ts';
 export type {
   LogEntry,
   ArtifactPool,

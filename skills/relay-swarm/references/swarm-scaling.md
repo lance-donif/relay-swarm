@@ -4,8 +4,8 @@
 
 ## 来源与定位
 
-- Paradigm 文章与 Appendix A 的阅读笔记：[`docs/references/swarm-scaling-laws.md`](../../../docs/references/swarm-scaling-laws.md)
-- `nanoclimb` 固定 commit 的源码阅读：[`docs/references/nanoclimb.md`](../../../docs/references/nanoclimb.md)
+- Paradigm 文章与 Appendix A：[Swarm Scaling Laws](https://www.paradigm.xyz/writing/swarm-scaling-laws)（仓库阅读笔记：`docs/references/swarm-scaling-laws.md`）
+- `nanoclimb` 上游仓库：[paradigmxyz/nanoclimb](https://github.com/paradigmxyz/nanoclimb)（仓库固定 commit 源码笔记：`docs/references/nanoclimb.md`）
 
 这两个上游对象是**设计灵感与参考实现**，不是 `relay-swarm` 已验证等价的证明。`relay-swarm` 没有复现 nanoclimb 的全部能力，也没有在本仓库任务上复现 Paradigm 的实验数字。
 

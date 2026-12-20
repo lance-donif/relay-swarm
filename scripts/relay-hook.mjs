@@ -21,10 +21,10 @@ import { fileURLToPath } from 'node:url';
 const ACTIVE_LEG_STATE_FILENAME = 'active-legs.json';
 const ACTIVE_LEG_SHARD_RE = /^active-legs\.[0-9a-f-]{36}\.json$/i;
 const STOP_FLAG_FILENAME = 'stop.flag';
-const UNEXPANDED_VAR_RE = /\$\{[^}]+\}/;
+const UNEXPANDED_VAR_RE = /\$\{[^}]+\}|%[^%]+%/;
 
 const SNAPSHOT_DENY_REASON =
-  'Relay Swarm artifact store (snapshots/ and pool.json) is strictly read-only to tools. Materialize a clean workspace leg and commit through relay_commit_leg instead.';
+  'Relay Swarm artifact store (snapshots/, pool.json) and configured evalHarnessDir are strictly read-only to tools. Materialize a clean workspace leg and commit through relay_commit_leg instead.';
 const ACTIVE_LEG_STOP_REASON =
   'Relay Swarm still has an active leg and no stop.flag is set. Commit or stop the active leg via relay_commit_leg / relay_stop before finishing.';
 
@@ -49,7 +49,7 @@ const SHELL_TOOLS = new Set([
 const REDIRECTION_OPS = new Set(['>', '>>', '>|']);
 const SEGMENT_OPS = new Set([';', '&&', '||', '|', '&', '(', ')', '\n', '\r']);
 const SHELL_COMMANDS = new Set(['bash', 'sh', 'zsh', 'dash', 'fish', 'cmd', 'powershell', 'pwsh']);
-const SHELL_COMMAND_FLAGS = new Set(['-c', '/c', '-command', '-encodedcommand', '-file']);
+const SHELL_COMMAND_FLAGS = new Set(['-c', '/c', '-command', '-encodedcommand', '-enc', '-ec', '-file']);
 const CHANGE_DIR_COMMANDS = new Set(['cd', 'chdir', 'set-location', 'sl', 'pushd']);
 const MOVE_COMMANDS = new Set(['mv', 'move', 'rename', 'ren', 'move-item', 'mi', 'rename-item', 'rni']);
 const DELETE_COMMANDS = new Set([
@@ -192,26 +192,47 @@ function matchesGenericRelaySnapshotPattern(targetPath) {
   return false;
 }
 
-function isProtectedPath(targetPath, dataDir) {
+function readConfiguredEvalHarnessDir(dataDir) {
+  const configPath = path.join(path.resolve(dataDir), 'config.json');
+  try {
+    const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    if (parsed && typeof parsed === 'object' && typeof parsed.evalHarnessDir === 'string') {
+      const trimmed = parsed.evalHarnessDir.trim();
+      if (trimmed.length > 0 && !UNEXPANDED_VAR_RE.test(trimmed)) {
+        return path.resolve(dataDir, trimmed);
+      }
+    }
+  } catch {
+    // Missing or unreadable config.json means no harness directory is configured.
+  }
+  return null;
+}
+
+function isProtectedPath(targetPath, dataDir, evalHarnessDir = null) {
   if (typeof targetPath !== 'string' || targetPath.trim().length === 0) return false;
   if (targetPath.includes('\0')) return false;
 
   let resolved;
-  let storeRoot;
+  const protectedRoots = [];
   try {
     resolved = path.resolve(targetPath);
-    storeRoot = path.join(path.resolve(dataDir), 'store');
+    protectedRoots.push(path.join(path.resolve(dataDir), 'store'));
+    if (typeof evalHarnessDir === 'string' && evalHarnessDir.trim().length > 0) {
+      protectedRoots.push(path.resolve(evalHarnessDir));
+    }
   } catch {
     return false;
   }
 
-  if (isPathInside(storeRoot, resolved)) return true;
-  try {
-    const canonicalStore = canonicalizeExistingPrefix(storeRoot);
-    const canonicalTarget = canonicalizeExistingPrefix(resolved);
-    if (isPathInside(canonicalStore, canonicalTarget)) return true;
-  } catch {
-    // Fall through to lexical/generic checks.
+  for (const root of protectedRoots) {
+    if (isPathInside(root, resolved)) return true;
+    try {
+      const canonicalRoot = canonicalizeExistingPrefix(root);
+      const canonicalTarget = canonicalizeExistingPrefix(resolved);
+      if (isPathInside(canonicalRoot, canonicalTarget)) return true;
+    } catch {
+      // Fall through to lexical/generic checks.
+    }
   }
 
   return matchesGenericRelaySnapshotPattern(resolved);
@@ -388,7 +409,7 @@ function positionalArgs(tokens) {
 
 function isCandidateProtected(candidate, state) {
   const resolved = resolvePathToken(candidate, state.cwd, state.env);
-  return Boolean(resolved && isProtectedPath(resolved, state.dataDir));
+  return Boolean(resolved && isProtectedPath(resolved, state.dataDir, state.evalHarnessDir ?? null));
 }
 
 function extractRedirectionTargets(segment) {
@@ -473,8 +494,56 @@ function rawFallbackWritesProtected(rawCommand, state) {
   return false;
 }
 
+function decodePowerShellEncodedCommand(encoded) {
+  if (typeof encoded !== 'string') return null;
+  const compact = encoded.replace(/\s+/g, '');
+  if (!compact || compact.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) {
+    return null;
+  }
+  try {
+    const buf = Buffer.from(compact, 'base64');
+    if (buf.length === 0 || buf.length % 2 !== 0) return null;
+    const decoded = buf.toString('utf16le');
+    if (!decoded.trim() || decoded.includes('\0')) return null;
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
+function looksRiskyNestedCommand(rawCommand, state) {
+  if (rawFallbackWritesProtected(rawCommand, state)) return true;
+  if (/(?:^|\s)-(?:encodedcommand|enc|ec)(?:\s|$)/i.test(rawCommand)) return true;
+  const tokens = tokenizeShell(rawCommand);
+  const hasWriteCue =
+    WRITE_API_PATTERN.test(rawCommand) ||
+    tokens.some((tok) => {
+      const b = commandBasename(tok);
+      return (
+        REDIRECTION_OPS.has(tok) ||
+        DELETE_COMMANDS.has(b) ||
+        MOVE_COMMANDS.has(b) ||
+        COPY_COMMANDS.has(b) ||
+        CREATE_COMMANDS.has(b) ||
+        CONTENT_COMMANDS.has(b) ||
+        META_COMMANDS.has(b)
+      );
+    });
+  if (!hasWriteCue) return false;
+  return (
+    tokens.some((tok) => isRelativeProtectedStoreTarget(tok) || isCandidateProtected(tok, state)) ||
+    /store[\\/](?:snapshots|pool\.json)|\.relay-swarm|relay[-_]swarm/i.test(rawCommand)
+  );
+}
+
 function analyzeShellCommand(rawCommand, initialState, depth = 0) {
-  if (depth > 4) return false;
+  if (depth > 4) {
+    if (looksRiskyNestedCommand(rawCommand, initialState)) {
+      diagnostic('Fail-safe deny on deeply nested command referencing protected store or encoded payload');
+      return true;
+    }
+    return false;
+  }
   const state = { ...initialState };
   const tokens = tokenizeShell(rawCommand);
   let segment = [];
@@ -513,9 +582,23 @@ function analyzeShellCommand(rawCommand, initialState, depth = 0) {
 
     if (SHELL_COMMANDS.has(cmd)) {
       const flagIndex = args.findIndex((arg) => SHELL_COMMAND_FLAGS.has(arg.toLowerCase()));
-      if (flagIndex >= 0 && flagIndex + 1 < args.length) {
-        const nested = args.slice(flagIndex + 1).join(' ');
-        if (analyzeShellCommand(nested, state, depth + 1)) return true;
+      if (flagIndex >= 0) {
+        const flagLower = args[flagIndex].toLowerCase();
+        if (flagLower === '-encodedcommand' || flagLower === '-enc' || flagLower === '-ec') {
+          if (flagIndex + 1 >= args.length) {
+            diagnostic(`Fail-safe deny on ${cmd} ${flagLower} with missing payload`);
+            return true;
+          }
+          const decoded = decodePowerShellEncodedCommand(args[flagIndex + 1]);
+          if (!decoded) {
+            diagnostic(`Fail-safe deny on undecodable ${cmd} ${flagLower} payload`);
+            return true;
+          }
+          if (analyzeShellCommand(decoded, state, depth + 1)) return true;
+        } else if (flagIndex + 1 < args.length) {
+          const nested = args.slice(flagIndex + 1).join(' ');
+          if (analyzeShellCommand(nested, state, depth + 1)) return true;
+        }
       }
     }
 
@@ -530,7 +613,7 @@ function analyzeShellCommand(rawCommand, initialState, depth = 0) {
       META_COMMANDS.has(cmd)
     ) {
       if (
-        cmd.startsWith('set-content') || cmd === 'add-content' || cmd === 'ac' ||
+        cmd.startsWith('set-content') || cmd === 'sc' || cmd === 'add-content' || cmd === 'ac' ||
         cmd === 'out-file' || cmd === 'clear-content' || cmd === 'clc' ||
         cmd === 'remove-item' || cmd === 'ri' || cmd === 'copy-item' || cmd === 'cpi' ||
         cmd === 'move-item' || cmd === 'mi' || cmd === 'new-item' || cmd === 'ni' ||
@@ -578,7 +661,17 @@ function analyzeShellCommand(rawCommand, initialState, depth = 0) {
   return false;
 }
 
+function getToolCall(payload) {
+  return payload.toolCall && typeof payload.toolCall === 'object' && !Array.isArray(payload.toolCall)
+    ? payload.toolCall
+    : null;
+}
+
 function getToolInput(payload) {
+  const toolCall = getToolCall(payload);
+  if (toolCall && toolCall.args !== undefined) {
+    return toolCall.args;
+  }
   return (
     payload.toolInput ??
     payload.tool_input ??
@@ -619,7 +712,7 @@ function toolMayWrite(toolName) {
   if (WRITE_TOOLS.has(toolName)) return true;
   const lower = toolName.toLowerCase();
   const action = lower.includes('__') ? lower.slice(lower.lastIndexOf('__') + 2) : lower;
-  return /(write|edit|patch|create|delete|remove|move|rename|copy|append|truncate|upload|save|put|post|update|set|commit|apply|replace|insert|mkdir|chmod|chown)/i.test(action);
+  return /(write|edit|patch|create|delete|remove|move|rename|copy|append|truncate|upload|save|put|post|update|set|commit|apply|replace|insert|mkdir|panel|report|chmod|chown)/i.test(action);
 }
 
 function denyPreToolUse(legacyDecision) {
@@ -630,8 +723,9 @@ function denyPreToolUse(legacyDecision) {
 }
 
 function handlePreToolUse(payload, legacyDecision = false) {
+  const toolCall = getToolCall(payload);
   const toolName = String(
-    payload.toolName ?? payload.tool_name ?? payload.tool ?? payload.name ?? '',
+    toolCall?.name ?? payload.toolName ?? payload.tool_name ?? payload.tool ?? payload.name ?? '',
   );
   const toolLower = toolName.toLowerCase();
   const toolInput = getToolInput(payload);
@@ -641,7 +735,8 @@ function handlePreToolUse(payload, legacyDecision = false) {
     typeof payload.cwd === 'string' && payload.cwd.trim()
       ? path.resolve(payload.cwd)
       : process.cwd();
-  const state = { cwd, env, dataDir };
+  const evalHarnessDir = readConfiguredEvalHarnessDir(dataDir);
+  const state = { cwd, env, dataDir, evalHarnessDir };
 
   if (
     toolInput === null ||
@@ -680,6 +775,7 @@ function handlePreToolUse(payload, legacyDecision = false) {
   }
 
   const directCandidates = [
+    toolInput.Path,
     toolInput.path,
     toolInput.filePath,
     toolInput.file_path,
@@ -740,7 +836,7 @@ function readActiveMarker(statePath) {
   }
 }
 
-function readActiveLegMarkers(dataDir) {
+function readActiveLegMarkers(dataDir, callerConversationId) {
   let foundAnyMarker = false;
   const legs = [];
   let entries = [];
@@ -754,10 +850,23 @@ function readActiveLegMarkers(dataDir) {
     }
     return { foundAnyMarker: false, active: false };
   }
+  const normalizedCaller =
+    typeof callerConversationId === 'string' && callerConversationId.trim().length > 0
+      ? callerConversationId.trim()
+      : '';
   for (const name of entries) {
     if (name !== ACTIVE_LEG_STATE_FILENAME && !ACTIVE_LEG_SHARD_RE.test(name)) continue;
     foundAnyMarker = true;
-    legs.push(...readActiveMarker(path.join(dataDir, name)));
+    for (const leg of readActiveMarker(path.join(dataDir, name))) {
+      const owner =
+        typeof leg.ownerConversationId === 'string' && leg.ownerConversationId.trim().length > 0
+          ? leg.ownerConversationId.trim()
+          : '';
+      if (owner && normalizedCaller && owner !== normalizedCaller) {
+        continue;
+      }
+      legs.push(leg);
+    }
   }
   return { foundAnyMarker, active: legs.length > 0 };
 }
@@ -788,14 +897,16 @@ function poolHasActiveLeg(poolPath) {
   return false;
 }
 
-function hasActiveLeg(dataDir, cwd) {
-  const markers = readActiveLegMarkers(dataDir);
+function hasActiveLeg(dataDir, cwd, callerConversationId) {
+  const markers = readActiveLegMarkers(dataDir, callerConversationId);
   if (markers.foundAnyMarker) {
     return markers.active;
   }
-  // Legacy fallback: check <dataDir>/pool.json and <cwd>/.relay-swarm/pool.json
+  // Fallback: check canonical <dataDir>/store/pool.json plus legacy <dataDir>/pool.json and cwd equivalents.
   const candidates = new Set([
+    path.resolve(dataDir, 'store', 'pool.json'),
     path.resolve(dataDir, 'pool.json'),
+    path.resolve(cwd, '.relay-swarm', 'store', 'pool.json'),
     path.resolve(cwd, '.relay-swarm', 'pool.json'),
   ]);
   for (const poolPath of candidates) {
@@ -815,8 +926,15 @@ function isStopHookActive(payload) {
 }
 
 function handleStop(payload, legacyDecision = false) {
-  // CRITICAL: prevent infinite continuation loops.
+  // CRITICAL: prevent infinite continuation loops and respect non-normal terminations.
   if (isStopHookActive(payload)) {
+    return {};
+  }
+  if (
+    typeof payload.terminationReason === 'string' &&
+    payload.terminationReason.length > 0 &&
+    payload.terminationReason !== 'NO_TOOL_CALL'
+  ) {
     return {};
   }
 
@@ -827,11 +945,16 @@ function handleStop(payload, legacyDecision = false) {
       : process.cwd();
   const stopFlagPath = path.join(dataDir, STOP_FLAG_FILENAME);
 
+  const callerConversationId =
+    typeof payload.conversationId === 'string' && payload.conversationId.trim().length > 0
+      ? payload.conversationId.trim()
+      : undefined;
+
   try {
     if (fs.existsSync(stopFlagPath)) {
       return {};
     }
-    if (hasActiveLeg(dataDir, cwd)) {
+    if (hasActiveLeg(dataDir, cwd, callerConversationId)) {
       return {
         decision: legacyDecision ? 'block' : 'continue',
         reason: ACTIVE_LEG_STOP_REASON,
@@ -845,14 +968,26 @@ function handleStop(payload, legacyDecision = false) {
   return {};
 }
 
+function normalizeEventName(value) {
+  if (typeof value !== 'string') return '';
+  const compact = value.trim().toLowerCase().replace(/[-_\s]/g, '');
+  if (compact === 'pretooluse') return 'pre-tool-use';
+  if (compact === 'stop') return 'stop';
+  return value.trim();
+}
+
 const args = process.argv.slice(2);
-const event = parseEventArg(args);
+const cliEvent = parseEventArg(args);
 const legacyDecision = hasLegacyDecisionFlag(args);
 const payload = readStdinJson();
 
 if (!payload) {
   respond({});
 }
+
+const event = normalizeEventName(
+  cliEvent || payload.hookEventName || payload.hook_event_name || '',
+);
 
 try {
   if (event === 'pre-tool-use') {

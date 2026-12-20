@@ -15,10 +15,43 @@ export interface IsolatedEvalParams {
   artifactPaths: string[];
   timeoutMs?: number;
   maxOutputBytes?: number;
+  /** Optional environment variables merged over `process.env` when spawning the evaluation command. */
   env?: Record<string, string>;
   evalHarnessDir?: string;
+  /** When true, strip credential/token environment variables before executing evalCommand. */
+  isolateEnv?: boolean;
   /** Optional cooperative cancellation signal for long-running evaluations. */
   signal?: AbortSignal;
+}
+
+const SENSITIVE_ENV_KEY_RE =
+  /(?:_TOKEN|_KEY|_SECRET|_PASSWORD|_CREDENTIAL|^(?:ANTHROPIC|OPENAI|CLAUDE|GEMINI|CODEX|AWS_SECRET|AWS_SESSION|GITHUB_TOKEN|HF_TOKEN|API_KEY))/i;
+const PRESERVED_ENV_KEY_RE =
+  /^(?:PATH|SYSTEMROOT|WINDIR|TEMP|TMP|TMPDIR|HOME|USERPROFILE|HOMEDRIVE|HOMEPATH|PATHEXT|COMSPEC|LANG|LC_.*|OS|PROCESSOR_.*|NUMBER_OF_PROCESSORS|NODE_.*|BUN_.*)$/i;
+
+export function buildSanitizedEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  extraEnv?: Record<string, string>,
+): NodeJS.ProcessEnv {
+  const filtered: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(baseEnv)) {
+    if (value === undefined) continue;
+    if (PRESERVED_ENV_KEY_RE.test(key) || !SENSITIVE_ENV_KEY_RE.test(key)) {
+      filtered[key] = value;
+    }
+  }
+  return { ...filtered, ...extraEnv };
+}
+
+function buildEvalEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  overrides: Record<string, string> | undefined,
+  isolateEnv: boolean,
+): NodeJS.ProcessEnv {
+  if (!isolateEnv) {
+    return { ...baseEnv, ...overrides };
+  }
+  return buildSanitizedEnv(baseEnv, overrides);
 }
 
 interface HarnessEntry {
@@ -268,11 +301,15 @@ function hashHarnessSnapshot(evalDir: string, entries: HarnessEntry[]): string {
   return hash.digest("hex");
 }
 
+function normalizeZero(n: number): number {
+  return Object.is(n, -0) ? 0 : n;
+}
+
 /**
  * Robustly parse a numeric score from evaluator output.
  * Priority:
  *  1. JSON object with numeric `score` field (whole stdout or last matching JSON line)
- *  2. Latest token by position among `SCORE=N` / `NANOCLIMB_SCORE=N` and `score: N` / `NANOCLIMB_SCORE: N`
+ *  2. Latest token by position among `SCORE=N` / `NANOCLIMB_SCORE=N` and `score: N` / `NANOCLIMB_SCORE: N` (case-insensitive)
  *  3. Final standalone numeric line
  */
 export function parseScore(rawOutput: string): number | null {
@@ -285,7 +322,7 @@ export function parseScore(rawOutput: string): number | null {
     if (parsed && typeof parsed === "object" && "score" in parsed) {
       const value = (parsed as { score: unknown }).score;
       if (typeof value === "number" && Number.isFinite(value)) {
-        return value;
+        return normalizeZero(value);
       }
     }
   } catch {
@@ -303,7 +340,7 @@ export function parseScore(rawOutput: string): number | null {
         if (parsed && typeof parsed === "object" && "score" in parsed) {
           const value = (parsed as { score: unknown }).score;
           if (typeof value === "number" && Number.isFinite(value)) {
-            return value;
+            return normalizeZero(value);
           }
         }
       } catch {
@@ -317,7 +354,7 @@ export function parseScore(rawOutput: string): number | null {
   let bestMatchValue: number | null = null;
   let bestMatchIsEquals = false;
 
-  for (const match of trimmed.matchAll(/\b(?:NANOCLIMB_)?SCORE\s*=\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g)) {
+  for (const match of trimmed.matchAll(/\b(?:NANOCLIMB_)?SCORE\s*=\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/gi)) {
     const rawNum = match[1];
     const index = match.index;
     if (rawNum === undefined || index === undefined) continue;
@@ -325,7 +362,7 @@ export function parseScore(rawOutput: string): number | null {
     if (!Number.isFinite(value)) continue;
     if (index > bestMatchIndex || (index === bestMatchIndex && !bestMatchIsEquals)) {
       bestMatchIndex = index;
-      bestMatchValue = value;
+      bestMatchValue = normalizeZero(value);
       bestMatchIsEquals = true;
     }
   }
@@ -338,20 +375,20 @@ export function parseScore(rawOutput: string): number | null {
     if (!Number.isFinite(value)) continue;
     if (index > bestMatchIndex) {
       bestMatchIndex = index;
-      bestMatchValue = value;
+      bestMatchValue = normalizeZero(value);
       bestMatchIsEquals = false;
     }
   }
 
   if (bestMatchValue !== null) {
-    return bestMatchValue;
+    return normalizeZero(bestMatchValue);
   }
 
   // 3. Final standalone numeric line.
   const lastLine = lines[lines.length - 1];
   if (lastLine !== undefined && /^-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(lastLine)) {
     const value = Number(lastLine);
-    if (Number.isFinite(value)) return value;
+    if (Number.isFinite(value)) return normalizeZero(value);
   }
 
   return null;
@@ -667,7 +704,7 @@ export async function runIsolatedEval(params: IsolatedEvalParams): Promise<EvalR
     }
 
     // 3. Execute evalCommand in the isolated directory with a hard timeout.
-    const execEnv: NodeJS.ProcessEnv = { ...process.env, ...env };
+    const execEnv = buildEvalEnv(process.env, env, params.isolateEnv === true);
     const shell = getShellLaunchSpec(evalCommand);
     const execResult = await new Promise<{
       stdout: string;

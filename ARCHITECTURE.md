@@ -18,7 +18,7 @@ For easier targets the first term dominates and larger $K$ raises total spend. F
 
 ### Design Implications
 
-1. **Limited peer communication (`allow_peer_chat: false` as cautious default)**: The article observed the best performance when workers did not communicate directly and only passed best solutions, but reported a small sample with statistically non-significant results. `relay-swarm` keeps peer chat disabled by default as a cautious isolation default, not as a proven universal optimum.
+1. **Limited peer communication (`allow_peer_chat: false` as cautious default)**: The article observed the best performance when workers did not communicate directly and only passed best solutions, but reported a small sample with statistically non-significant results (likewise the 4-relay parallel edge reported `p = 0.31–0.46`). `relay-swarm` keeps `allow_peer_chat: false` by default (`peerMessages: []`); when explicitly enabled (`true`), it broadcasts promoted best summaries and supports optional `peerMessage` delivery across legs.
 2. **Short-lived clean-artifact relays**: Long-running agents accumulate tuning debris and can get locked into polishing one architecture. Each leg starts from a read-only clean snapshot with only verified artifact files and a numeric target, and owned scratch state is wiped after completion.
 3. **Stall detection interrupts local polishing**: Detecting `stall_micro_tuning` or `stall_plateau` is used to stop unproductive local tuning and reset cleanly. The current MCP path defaults to the local `HeuristicStallJudge`, not Paradigm's reviewer LLM or nanoclimb's real-time referee.
 4. **Verified promotion gate**: Only candidates passing isolated evaluation with a strict improvement replace the canonical artifact.
@@ -36,8 +36,8 @@ For easier targets the first term dominates and larger $K$ raises total spend. F
 
 | Layer | Path | Responsibility |
 | --- | --- | --- |
-| Antigravity Plugin Manifest | `plugin.json` | Antigravity v1 schema metadata, branding, starter prompts, keywords. Preserved unchanged in semantics. |
-| Antigravity MCP Config | `mcp_config.json` | Launches stdio server `relay_swarm` via `${PLUGIN_ROOT}/scripts/run-mcp.sh` with persistent `RELAY_SWARM_DATA_DIR=${PLUGIN_DATA}`. |
+| Antigravity Plugin Manifest | `plugin.json` | Minimal Antigravity plugin metadata, branding, and starter prompts (`$schema`, `license`, and `keywords` removed per built-in plugin spec). |
+| Antigravity MCP Config | `mcp_config.json` | Launches stdio server `relay_swarm` via cross-platform `node` + `${PLUGIN_ROOT}/scripts/run-mcp.mjs` with persistent `RELAY_SWARM_DATA_DIR=${PLUGIN_DATA}`. |
 | Codex Plugin Manifest | `.codex-plugin/plugin.json` | Codex compatibility manifest (skills + MCP + bundled hooks) selected after Codex falls back from the Antigravity-schema root `plugin.json`. Declares `"hooks": "./hooks/hooks.json"`. |
 | Codex Marketplace | `.agents/plugins/marketplace.json` | Repo-level local Codex marketplace exposing `relay-swarm` from the repository root (`source.path: "./"`). |
 | Codex MCP Config | `.mcp.json` | Cross-platform stdio launch via `bun run ./scripts/codex-mcp.mjs` with `cwd: "."` and forwarded optional `RELAY_SWARM_DATA_DIR` / `PLUGIN_DATA` (`env_vars`). The launcher derives the canonical `<CODEX_HOME>/plugins/data/relay-swarm-relay-swarm` directory when no explicit data env is supplied. |
@@ -45,17 +45,18 @@ For easier targets the first term dominates and larger $K$ raises total spend. F
 | Shared Skill | `skills/relay-swarm/SKILL.md` | Zero-ceremony `$relay-swarm:relay-swarm <task>` (Codex namespaced skill or `@relay-swarm` plugin mention) / `/relay-swarm <task>` (Antigravity) coordinator loop, with optional progress board, stop triggers, and Codex hook guidance. |
 | Knowledge References | `docs/references/`, `skills/relay-swarm/references/swarm-scaling.md` | Reading notes for the Paradigm scaling model and the nanoclimb snapshot, plus coordinator operating principles and capability-boundary notes. |
 | Subagent Templates | `agents/relay-worker.md`, `agents/stall-judge.md` | Antigravity role-separated worker (sandboxed, no MCP/history) and judge (read-only, JSON verdict). Codex does not auto-register plugin `agents/`. |
-| Isolation Rule | `rules/relay-isolation.md` | Antigravity `model_decision` rule enforcing clean snapshots, `allow_peer_chat: false`, isolated eval, and clean wipes. Not auto-loaded by Codex. |
-| Antigravity Lifecycle Hook | `scripts/relay-hook.sh`, `scripts/relay-hook.mjs` | Zero-dependency Antigravity hook enforcing native `PreToolUse` (`deny`) and `Stop` (`continue`) decisions over `pool.json` / `stop.flag`. Retained unchanged alongside the independent Codex adapter. |
+| Isolation Rule | `rules/AGENTS.md` | Frontmatter-free Antigravity rule enforcing clean snapshots, `allow_peer_chat: false`, isolated eval, and clean wipes. Not auto-loaded by Codex. |
+| Antigravity Lifecycle Hook | `hooks.json`, `scripts/relay-hook.mjs` (plus legacy `scripts/relay-hook.sh`) | Zero-dependency Antigravity hook enforcing native `PreToolUse` (`deny`) and `Stop` (`continue`) decisions over `active-legs*.json`, `store/pool.json`, and `stop.flag` via `node ./scripts/relay-hook.mjs` (supports AGY `toolCall.{name,args}` and `terminationReason`). |
 | Dynamic Verifier | `scripts/verify-dynamic.ts` | End-to-end dynamic verification suite (`bun run verify:dynamic`) covering workspace safety, `relay_stop`, re-initialization, and MCP flows. |
-| Core Types & Config | `src/types.ts`, `src/config.ts` | Shared types, `DEFAULT_CONFIG`, validation (including `spawnHoldMs` in `[0, 300000]` ms and `judge` thresholds). |
+| Core Types & Config | `src/types.ts`, `src/config.ts` | Shared types, `DEFAULT_CONFIG`, validation (including `spawnHoldMs` in `[0, 300000]` ms, `judge.enabled`, `judge.backend: "heuristic" | "cli"`, `judge.patienceSteps`, `relativeEpsilon`, `mode: "relay" | "fleet"`, `evalHarnessDir`, `isolateEnv`, `verifySeed`, and `pruneKeepCount`). |
 | Artifact Store | `src/artifact-store.ts` | Immutable read-only snapshot pool, Top-K tracking, `pruneOldSnapshots(keepCount?)`, and automatic `pool.json.bak` recovery if `pool.json` is corrupt. |
-| Target Generator | `src/target-generator.ts` | Computes dynamic aggressive target scores for each relay leg from the current frontier and `targetAggressiveness`. |
-| Scheduler | `src/scheduler.ts` | Parallel leg admission, budget/leg-count guardrails, `spawnHoldMs` pacing, and abort propagation on `relay_stop` or leg timeout. Passes `controller.signal` to `runIsolatedEval` so cancellation kills the evaluation process tree. |
-| Isolated Evaluator | `src/evaluator.ts` | Runs `evalCommand` in a temp directory (`TMPDIR` if set, otherwise `os.tmpdir()`), using `sh -c` on POSIX and `cmd.exe /d /s /c` on Windows. Supports `AbortSignal`, asynchronously kills process trees on timeout/cancel (POSIX group signals; Windows async `taskkill /T /F` with retry, PID verification, and direct-kill fallback), and validates exit code, score parsing, and tamper checks. |
-| Stall Judge | `src/judge.ts` | Heuristic and CLI-backed stall judge (`createCliJudgeBackend`) emitting `continue`, `stall_micro_tuning`, or `stall_plateau` (plus `budget_exhausted` in the protocol type). |
+| Target Generator | `src/target-generator.ts` | Computes dynamic aggressive target scores and `rationale` for each relay leg from the current frontier and `targetAggressiveness` (local strategy, distinct from `nanoclimb`'s tiered `2%/5%/9%`). |
+| Scheduler | `src/scheduler.ts` | Parallel leg admission (`mode: "relay" | "fleet"`), budget/leg-count guardrails, `spawnHoldMs` pacing, real `allow_peer_chat` broadcast/`peerMessage` queue, and abort propagation on `relay_stop` or leg timeout. Passes `controller.signal` to `runIsolatedEval` so cancellation kills the evaluation process tree. |
+| Isolated Evaluator | `src/evaluator.ts` | Runs `evalCommand` in a temp directory (`TMPDIR` if set, otherwise `os.tmpdir()`), using `sh -c` on POSIX and `cmd.exe /d /s /c` on Windows, with optional `evalHarnessDir`, `isolateEnv`, and `verifySeed` isolation hooks. Supports `AbortSignal`, asynchronously kills process trees on timeout/cancel (POSIX group signals; Windows async `taskkill /T /F` with retry, PID verification, and direct-kill fallback), and validates exit code, score parsing, and tamper checks. |
+| Stall Judge | `src/judge.ts` | Heuristic and CLI-backed stall judge (`judge.enabled`, `judge.backend: "heuristic" | "cli"` via `createCliJudgeBackend`) emitting `continue`, `stall_micro_tuning`, or `stall_plateau` (plus `budget_exhausted` in the protocol type). |
 | Logger & Reporter | `src/logger.ts` | Structured trajectory logging and Markdown summary generation (`run-report.md`). |
-| MCP Server | `src/mcp-server.ts` | Stdio MCP server exposing 9 tools (`relay_init`, `relay_configure`, `relay_status`, `relay_next_leg_spec`, `relay_commit_leg`, `relay_get_logs`, `relay_report`, `relay_stop`, `relay_panel`). Resolves data dir as `RELAY_SWARM_DATA_DIR` > `PLUGIN_DATA` > `~/.relay-swarm`, uses `fileURLToPath` for Windows-safe direct-entry detection, persists `<dataDir>/active-legs.json` for Stop hooks, and runs the Heuristic stall judge on valid commits (auto-derived observations or strictly validated explicit observations). Invalid evaluations produce `status: "failed"`, `judgeDecision: null`, and are never reclassified as aborted stalls. |
+| MCP Server | `src/mcp-server.ts` | Stdio MCP server exposing 9 tools (`relay_init`, `relay_configure`, `relay_status`, `relay_next_leg_spec`, `relay_commit_leg`, `relay_get_logs`, `relay_report`, `relay_stop`, `relay_panel`). Resolves data dir as `RELAY_SWARM_DATA_DIR` > `PLUGIN_DATA` > `~/.relay-swarm`, uses `fileURLToPath` for Windows-safe direct-entry detection, persists `ownerConversationId`-scoped `<dataDir>/active-legs*.json` for Stop hooks, maintains the `allow_peer_chat` queue, surfaces cold-start `baselineKnown: false`, caller-reported `costWarning`, and `plasticityWarning` (`totalLegs >= 15`), and runs the configured judge on valid commits (`buildAutoJudgeObservations` preserves the initial `baseline` observation, or strictly validates explicit observations). Invalid evaluations produce `status: "failed"`, `judgeDecision: null`, and are never reclassified as aborted stalls. |
+| Dashboard & Sidecar | `src/dashboard-types.ts`, `src/dashboard-server.ts`, `src/dashboard.ts`, `sidecars/relay_board/` | Read-only live Swarm/Hive panel (`--rs-*` isolated CSS variables, WCAG 2.1 AA >= 5.85:1). Empty state with zero legs/posts/threads/artifacts truthfully reports `isLive: false` (with optional `connected: true` indicating listener health), rendering `待启动` / `暂无运行` instead of fake demo data or misleading green `实时` indicators. |
 | Public Entrypoint | `src/index.ts` | Re-exports core modules including `createCliJudgeBackend`. |
 | Formal Proofs | `formal/RelaySwarmProofs.lean`, `formal/README.md` | Self-contained, zero-Mathlib, zero-`sorry`, zero-custom-axiom Lean 4 proofs of core safety invariants. |
 | Assets | `assets/logo.svg` | 128×128 square SVG icon legible on light and dark themes. |
@@ -67,7 +68,7 @@ flowchart TD
     U["User: $relay-swarm:relay-swarm &lt;task&gt; (Codex) / /relay-swarm &lt;task&gt; (Antigravity)"] --> C["Coordinator Agent (SKILL.md)"]
     C -->|"relay_init / relay_configure"| M["MCP Server: relay_swarm (stdio)"]
     M --> S["Read-Only Clean Artifact Store (pool.json + pool.json.bak)"]
-    M --> CFG["Config (K, spawnHoldMs, stall_patience, allow_peer_chat=false)"]
+    M --> CFG["Config (K, mode, spawnHoldMs, judge.patienceSteps, allow_peer_chat=false)"]
     M -->|"active-legs.json / stop.flag"| H["Codex Hook Adapter (PreToolUse + Stop)"]
     H -->|"deny store/ writes"| S
     S -->|"relay_next_leg_spec (Immutable Snapshot + Target)"| W1["relay-worker Leg 1 (Fresh Sandbox)"]
@@ -86,13 +87,13 @@ flowchart TD
 
 ## 4. Lifecycle Hook Contracts
 
-### 4.1 Antigravity Legacy Hook (`scripts/relay-hook.sh`, `scripts/relay-hook.mjs`)
+### 4.1 Antigravity Native Lifecycle Hook (`hooks.json`, `scripts/relay-hook.mjs`)
 
-- Invoked via `./scripts/relay-hook.sh --event <pre-tool-use|stop> [--legacy-decision]` (auto-selects `bun`, `/usr/local/bun/bin/bun`, or `node`; fails open `{}` if no runtime is available).
+- Primary entrypoint declared in root `hooks.json`: `node ./scripts/relay-hook.mjs --event <pre-tool-use|stop> [--legacy-decision]` (zero-dependency and bash-free on Windows `cmd /c` and POSIX `sh -c`). Legacy wrapper `scripts/relay-hook.sh` is retained solely for compatibility reference.
 - Reads event JSON on `stdin`, exits `0`, and writes a single JSON line to `stdout`:
-  - **`PreToolUse` (`--event pre-tool-use`)**: Checks write/edit tools targeting `snapshots/` paths under `.relay-swarm` or `relay-swarm`. Returns `{"decision": "deny", "reason": "..."}` by default (native Antigravity hook schema), or `{"decision": "block", "reason": "..."}` when `--legacy-decision` is passed. All other tools/paths return `{}`.
-  - **`Stop` (`--event stop`)**: Returns `{}` immediately when `continuationActive === true` (or `continuation_active === true`) to prevent infinite continuation loops. If no `stop.flag` exists and `pool.json` reports an active leg, returns `{"decision": "continue", "reason": "..."}` (or `"block"` with `--legacy-decision`).
-  - **Fail-open guarantee**: Empty stdin, malformed JSON, unknown events, or unreadable `pool.json` return `{}` with exit code `0`.
+  - **`PreToolUse` (`--event pre-tool-use`)**: Handles native AGY `toolCall.{name,args}` (plus legacy `toolName`/`toolInput`) and checks write/edit/shell/MCP tools targeting `<dataDir>/store/` (`snapshots/`, `pool.json(.bak)`). Returns `{"decision": "deny", "reason": "..."}` by default (native Antigravity hook schema), or `{"decision": "block", "reason": "..."}` when `--legacy-decision` is passed. All other tools/paths return `{}`.
+  - **`Stop` (`--event stop`)**: Returns `{}` immediately when `continuationActive === true` (or `continuation_active === true`) or when `terminationReason` is non-`NO_TOOL_CALL` to prevent infinite continuation loops. If no `stop.flag` exists and active-leg markers (`active-legs*.json`, scoped by `ownerConversationId` when present, or fallback `store/pool.json` / `pool.json`) report an active leg, returns `{"decision": "continue", "reason": "..."}` (or `"block"` with `--legacy-decision`).
+  - **Fail-open guarantee**: Empty stdin, malformed JSON, unknown events, or unreadable state files return `{}` with exit code `0`.
 
 ### 4.2 Codex Bundled Hook Adapter (`hooks/hooks.json`, `scripts/codex-hook.mjs`, `scripts/codex-hook-core.mjs`)
 
@@ -147,24 +148,26 @@ Zero-Mathlib, zero-`sorry`, zero-custom-axiom Lean 4 proofs cover five core safe
 
 ## 8. File Manifest
 
-- `plugin.json` — Antigravity plugin manifest (preserved)
-- `mcp_config.json` — Antigravity `relay_swarm` stdio MCP server config
+- `plugin.json` — Antigravity plugin manifest (trimmed to built-in plugin fields)
+- `mcp_config.json` — Antigravity `relay_swarm` stdio MCP server config (`node` + `scripts/run-mcp.mjs`)
+- `hooks.json` — Antigravity root `PreToolUse` + `Stop` command hook declarations (`node ./scripts/relay-hook.mjs`)
 - `.codex-plugin/plugin.json` — Codex compatibility manifest (skills + MCP + hooks)
 - `.agents/plugins/marketplace.json` — repo-level local Codex marketplace
 - `.mcp.json` — Codex cross-platform Bun stdio MCP config via `scripts/codex-mcp.mjs`
 - `hooks/hooks.json` — Codex `PreToolUse` + `Stop` command hook declarations
 - `scripts/codex-hook.mjs`, `scripts/codex-hook-core.mjs` — Codex hook adapter and path/command analysis core
 - `scripts/codex-mcp.mjs` — Codex MCP launcher with canonical plugin data-directory derivation
-- `scripts/relay-hook.sh`, `scripts/relay-hook.mjs` — Antigravity lifecycle hook (retained)
-- `scripts/run-mcp.sh` — Antigravity MCP launcher
+- `scripts/relay-hook.mjs` (legacy wrapper `scripts/relay-hook.sh`) — Antigravity lifecycle hook
+- `scripts/run-mcp.mjs` (legacy wrapper `scripts/run-mcp.sh`) — Antigravity MCP launchers
+- `scripts/build-agy-plugin.ts` — Builds clean AGY staging bundle at `dist/agy-plugin/relay-swarm/`
 - `assets/logo.svg` — 128×128 square SVG plugin icon
 - `skills/relay-swarm/SKILL.md` — Shared zero-ceremony `$relay-swarm:relay-swarm` / `/relay-swarm` runbook
 - `skills/relay-swarm/references/swarm-scaling.md` — Coordinator reference for width/budget planning, anti-lock-in guidance, and capability boundaries
 - `docs/references/` — Paradigm scaling-law notes, fixed-commit nanoclimb notes, and reference index
 - `agents/relay-worker.md`, `agents/stall-judge.md` — Antigravity worker and judge subagent templates
-- `rules/relay-isolation.md` — Antigravity artifact & peer-chat isolation rule
+- `rules/AGENTS.md` — Frontmatter-free Antigravity artifact & peer-chat isolation rule
 - `src/` — `types.ts`, `config.ts`, `artifact-store.ts`, `target-generator.ts`, `scheduler.ts`, `evaluator.ts`, `judge.ts`, `logger.ts`, `mcp-server.ts`, `index.ts`
-- `scripts/verify-dynamic.ts`, `scripts/verify-quint.sh`, `scripts/verify-z3.ts`, `scripts/verify-lemmascript.ts` — dynamic/formal verification scripts
+- `scripts/verify-dynamic.ts`, `scripts/verify-quint.ts`, `scripts/verify-z3.ts`, `scripts/verify-lemmascript.ts`, `scripts/verify-formal.ts` — dynamic/formal verification scripts
 - `formal/` — `RelaySwarmProofs.lean`, `README.md`, Quint/LemmaScript proof artifacts
 - `.gitignore` — ignores local `node_modules/`, `.relay-swarm*` state, and `*.tmp` artifacts
 - `tests/` — Unit, integration, Codex adapter/hook contract, and PBT/state-model suite (`tests/codex-plugin.test.ts`, `tests/codex-hooks.test.ts`, `tests/relay-swarm.test.ts`, `tests/dashboard.test.ts`, `tests/pbt-harness.ts`)

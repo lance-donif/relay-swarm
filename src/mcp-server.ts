@@ -6,21 +6,27 @@ import * as crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 import type {
+  ArtifactSnapshot,
   EvalResult,
   JudgeDecision,
   JudgeObservation,
   LegLogEntry,
+  PeerMessage,
   RelaySwarmConfig,
   TargetAssignment,
 } from './types.ts';
 import { isBetterScore } from './types.ts';
 import { DEFAULT_CONFIG, loadConfig, saveConfig, validateConfig } from './config.ts';
-import { ArtifactStore } from './artifact-store.ts';
+import {
+  ArtifactStore,
+  detectSuspiciousTuningFiles,
+  getStoreDir,
+} from './artifact-store.ts';
 import { generateTarget } from './target-generator.ts';
 import { runIsolatedEval } from './evaluator.ts';
-import { HeuristicStallJudge } from './judge.ts';
+import type { JudgeBackend } from './judge.ts';
+import { HeuristicStallJudge, createCliJudgeBackend } from './judge.ts';
 import { RelayLogger, computeSimpleDiffSummary } from './logger.ts';
-import { createDemoSnapshot } from './dashboard-types.ts';
 import { readSnapshotFromDataDir, writeDashboardHtmlFile } from './dashboard-server.ts';
 
 interface JsonRpcRequest {
@@ -51,8 +57,25 @@ interface ActiveLegRecord {
   baselineFiles: Record<string, string>;
   backtracked: boolean;
   target: TargetAssignment;
+  reservedBudgetUsd: number;
+  ownerConversationId?: string;
+  workerConversationId?: string;
   startedAt: string;
   startMs: number;
+}
+
+function normalizeConversationId(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > 128 ||
+    trimmed.includes('..') ||
+    /[\0\r\n]/.test(trimmed)
+  ) {
+    return undefined;
+  }
+  return trimmed;
 }
 
 function readArtifactFiles(rootDir: string, artifactPaths: string[]): Record<string, string> {
@@ -118,17 +141,23 @@ export interface DataDirEnvironment {
   PLUGIN_DATA?: string | undefined;
 }
 
+const UNEXPANDED_VAR_RE = /\$\{[^}]+\}|%[^%]+%/;
+
 /**
  * Resolve persistent relay state in host-neutral priority order:
  * RELAY_SWARM_DATA_DIR > PLUGIN_DATA > ~/.relay-swarm.
+ * Empty strings and unexpanded placeholders (${...} or %...%) are skipped.
  */
 export function resolveDataDir(
   env: DataDirEnvironment = process.env,
   homeDir: string = os.homedir(),
 ): string {
   for (const candidate of [env.RELAY_SWARM_DATA_DIR, env.PLUGIN_DATA]) {
-    if (typeof candidate === 'string' && candidate.trim() !== '') {
-      return path.resolve(candidate.trim());
+    if (typeof candidate === 'string') {
+      const trimmed = candidate.trim();
+      if (trimmed !== '' && !UNEXPANDED_VAR_RE.test(trimmed)) {
+        return path.resolve(trimmed);
+      }
     }
   }
   return path.resolve(homeDir, '.relay-swarm');
@@ -321,33 +350,75 @@ function safeWipeDir(dirPath: string): void {
   }
 }
 
-class RelayMcpServerState {
+export interface RelayMcpServerStateOptions {
+  evalFn?: typeof runIsolatedEval;
+  judge?: JudgeBackend;
+}
+
+export class RelayMcpServerState {
   private dataDir: string;
   private config: RelaySwarmConfig;
   private store: ArtifactStore;
   private logger: RelayLogger;
-  private judge = new HeuristicStallJudge();
+  private readonly evalFn: typeof runIsolatedEval;
+  private readonly injectedJudge: JudgeBackend | undefined;
+  private activeJudge: JudgeBackend;
   private totalLegs = 0;
   private legCounter = 0;
   private spentBudgetUsd = 0;
+  private reservedBudgetUsd = 0;
+  private peerMessages: PeerMessage[] = [];
+  private readonly maxPeerMessages = 50;
+  private initialSeedScore: number | null = null;
+  private initialSeedArtifactId: string | null = null;
   private activeLegs = new Map<string, ActiveLegRecord>();
+  private commitControllers = new Map<string, AbortController>();
   // A Stop hint belongs to this server, not to the entire shared data directory.
   private activeMarker?: string;
   private observationFloor = 0;
+  private runEpoch = 0;
 
-  constructor(initialDataDir?: string) {
+  constructor(initialDataDir?: string, options?: RelayMcpServerStateOptions) {
     this.dataDir = initialDataDir && initialDataDir.trim()
       ? path.resolve(initialDataDir.trim())
       : resolveDataDir();
     fs.mkdirSync(this.dataDir, { recursive: true });
     this.config = this.safeLoadConfig(this.dataDir);
     this.store = new ArtifactStore(
-      path.join(this.dataDir, 'store'),
+      getStoreDir(this.dataDir),
       this.config.direction,
       this.config.topK,
       this.config.seed,
     );
     this.logger = new RelayLogger(this.dataDir);
+    this.evalFn = options?.evalFn ?? runIsolatedEval;
+    this.injectedJudge = options?.judge;
+    this.activeJudge = this.resolveJudgeBackend();
+  }
+
+  private resolveJudgeBackend(): JudgeBackend {
+    if (this.injectedJudge) {
+      return this.injectedJudge;
+    }
+    if (this.config.judge.backend === 'cli') {
+      return createCliJudgeBackend({
+        command: this.config.judge.cliCommand,
+        args: this.config.judge.cliArgs,
+        timeoutMs: this.config.judge.cliTimeoutMs,
+        isolateEnv: this.config.isolateEnv,
+      });
+    }
+    return new HeuristicStallJudge();
+  }
+
+  private pushPeerMessage(msg: PeerMessage): void {
+    if (!this.config.allow_peer_chat) {
+      return;
+    }
+    this.peerMessages.push(msg);
+    if (this.peerMessages.length > this.maxPeerMessages) {
+      this.peerMessages.splice(0, this.peerMessages.length - this.maxPeerMessages);
+    }
   }
 
   private safeLoadConfig(dir: string): RelaySwarmConfig {
@@ -369,10 +440,11 @@ class RelayMcpServerState {
 
   private rebindDataDir(newDir: string): void {
     this.dispose();
+    this.runEpoch += 1;
     this.dataDir = path.resolve(newDir);
     fs.mkdirSync(this.dataDir, { recursive: true });
     this.store = new ArtifactStore(
-      path.join(this.dataDir, 'store'),
+      getStoreDir(this.dataDir),
       this.config.direction,
       this.config.topK,
       this.config.seed,
@@ -382,6 +454,11 @@ class RelayMcpServerState {
     this.totalLegs = 0;
     this.legCounter = 0;
     this.spentBudgetUsd = 0;
+    this.reservedBudgetUsd = 0;
+    this.peerMessages = [];
+    this.initialSeedScore = null;
+    this.initialSeedArtifactId = null;
+    this.activeJudge = this.resolveJudgeBackend();
   }
 
   /** Atomically publish only this instance's legs; never overwrite a peer's marker. */
@@ -401,6 +478,8 @@ class RelayMcpServerState {
         workerId: leg.workerId,
         legIndex: leg.legIndex,
         workspaceDir: leg.workspaceDir,
+        ...(leg.ownerConversationId ? { ownerConversationId: leg.ownerConversationId } : {}),
+        ...(leg.workerConversationId ? { workerConversationId: leg.workerConversationId } : {}),
         startedAt: leg.startedAt,
       })),
     };
@@ -440,8 +519,18 @@ class RelayMcpServerState {
     }
   }
 
+  private abortInFlightCommits(reason: string): void {
+    for (const controller of this.commitControllers.values()) {
+      if (!controller.signal.aborted) {
+        controller.abort(new Error(`relay_stop: ${reason}`));
+      }
+    }
+  }
+
   public dispose(): void {
+    this.abortInFlightCommits('server_disposed');
     this.activeLegs.clear();
+    this.reservedBudgetUsd = 0;
     this.syncActiveLegState();
     this.activeMarker = undefined;
   }
@@ -453,12 +542,12 @@ class RelayMcpServerState {
     return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
   }
 
-  private getStopFlagPath(): string {
-    return path.join(this.dataDir, 'stop.flag');
+  private getStopFlagPath(dir: string = this.dataDir): string {
+    return path.join(dir, 'stop.flag');
   }
 
-  private isStopRequested(): boolean {
-    return fs.existsSync(this.getStopFlagPath());
+  private isStopRequested(dir: string = this.dataDir): boolean {
+    return fs.existsSync(this.getStopFlagPath(dir));
   }
 
   private clearStopFlag(): void {
@@ -470,8 +559,14 @@ class RelayMcpServerState {
   }
 
   public async handleInit(args: Record<string, unknown>): Promise<unknown> {
+    if (typeof args.dataDir === 'string' && args.dataDir.trim() !== '') {
+      const trimmedDataDir = args.dataDir.trim();
+      if (UNEXPANDED_VAR_RE.test(trimmedDataDir)) {
+        throw new Error(`Invalid dataDir: contains unexpanded variable placeholder "${trimmedDataDir}"`);
+      }
+    }
     const targetDataDir = typeof args.dataDir === 'string' && args.dataDir.trim()
-      ? path.resolve(args.dataDir)
+      ? path.resolve(args.dataDir.trim())
       : this.dataDir;
 
     const configPatch = (args.config && typeof args.config === 'object')
@@ -488,7 +583,7 @@ class RelayMcpServerState {
       judge: {
         ...DEFAULT_CONFIG.judge,
         ...this.config.judge,
-        ...(configPatch.judge ?? {}),
+        ...configPatch.judge,
       },
       dataDir: targetDataDir,
       allow_peer_chat:
@@ -504,12 +599,31 @@ class RelayMcpServerState {
     const configPath = path.join(this.dataDir, 'config.json');
     saveConfig(this.config, configPath);
 
-    let seededArtifact: unknown = null;
+    let seededArtifact: ArtifactSnapshot | null = null;
+    let initialScoreVerified = false;
     if (typeof args.seedDir === 'string' && args.seedDir.trim()) {
-      const seedDir = path.resolve(args.seedDir);
-      const initialScore = typeof args.initialScore === 'number' ? args.initialScore : 0;
+      const seedDir = path.resolve(args.seedDir.trim());
+      const hasExplicitScore = typeof args.initialScore === 'number' && Number.isFinite(args.initialScore);
+      let initialScore = hasExplicitScore ? (args.initialScore as number) : 0;
+      if (this.config.verifySeed === true || !hasExplicitScore) {
+        const seedEval = await this.evalFn({
+          evalCommand: this.config.evalCommand,
+          workspaceDir: seedDir,
+          artifactPaths: this.config.artifactPaths,
+          timeoutMs: this.config.legTimeoutMs,
+          evalHarnessDir: this.config.evalHarnessDir,
+          isolateEnv: this.config.isolateEnv,
+        });
+        if (seedEval.exitCode !== 0 || seedEval.tampered || !Number.isFinite(seedEval.score)) {
+          throw new Error(
+            `Seed verification failed: ${seedEval.error ?? `exit ${seedEval.exitCode}`}`,
+          );
+        }
+        initialScore = seedEval.score;
+        initialScoreVerified = true;
+      }
       const archTag = typeof args.architectureTag === 'string' ? args.architectureTag : 'seed';
-      seededArtifact = this.store.publish({
+      const publishedSeed = this.store.publish({
         legId: 'seed-0',
         workerId: 0,
         parentArtifactId: null,
@@ -518,6 +632,9 @@ class RelayMcpServerState {
         artifactPaths: this.config.artifactPaths,
         architectureTag: archTag,
       });
+      seededArtifact = publishedSeed;
+      this.initialSeedScore = publishedSeed.score;
+      this.initialSeedArtifactId = publishedSeed.id;
     }
 
     return {
@@ -526,6 +643,7 @@ class RelayMcpServerState {
       configPath,
       config: this.config,
       seededArtifact,
+      initialScoreVerified,
     };
   }
 
@@ -541,12 +659,16 @@ class RelayMcpServerState {
       artifactPaths: patch.artifactPaths ? [...patch.artifactPaths] : [...this.config.artifactPaths],
       judge: {
         ...this.config.judge,
-        ...(patch.judge ?? {}),
+        ...patch.judge,
       },
       dataDir: this.dataDir,
     };
     validateConfig(merged);
     this.config = merged;
+    if (!this.config.allow_peer_chat) {
+      this.peerMessages = [];
+    }
+    this.activeJudge = this.resolveJudgeBackend();
 
     const configPath = path.join(this.dataDir, 'config.json');
     saveConfig(this.config, configPath);
@@ -566,6 +688,7 @@ class RelayMcpServerState {
     };
     fs.mkdirSync(this.dataDir, { recursive: true });
     fs.writeFileSync(stopFlagPath, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+    this.abortInFlightCommits(reason);
     this.syncActiveLegState();
     this.tryWriteRunReport();
 
@@ -589,7 +712,10 @@ class RelayMcpServerState {
   public handleStatus(): unknown {
     const best = this.store.getBest();
     const topK = this.store.getTopK(this.config.topK);
-    const remainingBudgetUsd = Math.max(0, this.config.globalBudgetUsd - this.spentBudgetUsd);
+    const remainingBudgetUsd = Math.max(
+      0,
+      this.config.globalBudgetUsd - this.spentBudgetUsd - this.reservedBudgetUsd,
+    );
 
     return {
       dataDir: this.dataDir,
@@ -599,12 +725,21 @@ class RelayMcpServerState {
       totalLegs: this.totalLegs,
       maxTotalLegs: this.config.maxTotalLegs,
       spentBudgetUsd: this.spentBudgetUsd,
+      reservedBudgetUsd: this.reservedBudgetUsd,
       remainingBudgetUsd,
       activeLegsCount: this.activeLegs.size,
       stopRequested: this.isStopRequested(),
       allow_peer_chat: this.config.allow_peer_chat,
+      peerMessagesCount: this.peerMessages.length,
       direction: this.config.direction,
       concurrency: this.config.concurrency,
+      activeMode: this.config.mode ?? 'relay',
+      evalHarnessConfigured: Boolean(this.config.evalHarnessDir),
+      isolateEnv: Boolean(this.config.isolateEnv),
+      plasticityWarning:
+        this.totalLegs >= 15
+          ? 'High leg count (totalLegs >= 15): Paradigm plasticity decay h(ℓ) ∝ ℓ^-1.55 increases lock-in risk; consider backtracking or restarting from a fresh structural seed.'
+          : null,
     };
   }
 
@@ -631,29 +766,6 @@ class RelayMcpServerState {
     return { report, reportPath };
   }
 
-  private hasPersistedPanelData(): boolean {
-    const poolPath = path.join(this.dataDir, 'pool.json');
-    if (fs.existsSync(poolPath)) {
-      try {
-        const parsed = JSON.parse(fs.readFileSync(poolPath, 'utf8')) as { history?: unknown };
-        if (Array.isArray(parsed.history) && parsed.history.length > 0) {
-          return true;
-        }
-      } catch {
-        // Ignore corrupt/unreadable pool.json and fall through to log check
-      }
-    }
-    const logPath = this.logger.getLogPath();
-    if (fs.existsSync(logPath)) {
-      try {
-        return this.logger.readAll().length > 0;
-      } catch {
-        return false;
-      }
-    }
-    return false;
-  }
-
   public handlePanel(args: Record<string, unknown> = {}): unknown {
     const rawOutputPath = args.outputPath;
     let targetPath = path.join(this.dataDir, 'logs', 'relay-panel.html');
@@ -667,7 +779,6 @@ class RelayMcpServerState {
       targetPath = path.resolve(rawOutputPath.trim());
     }
 
-    const demo = typeof args.demo === 'boolean' ? args.demo : undefined;
     const title = typeof args.title === 'string' && args.title.trim()
       ? args.title.trim()
       : undefined;
@@ -675,17 +786,12 @@ class RelayMcpServerState {
       ? args.goal.trim()
       : undefined;
 
-    const useDemoIfEmpty = demo ?? true;
-    const isDemo = demo === true || (useDemoIfEmpty && !this.hasPersistedPanelData());
-    const snapshot = demo === true
-      ? createDemoSnapshot()
-      : readSnapshotFromDataDir(this.dataDir, {
-          title,
-          goal,
-          direction: this.config.direction,
-          allowPeerChat: this.config.allow_peer_chat,
-          useDemoIfEmpty,
-        });
+    const snapshot = readSnapshotFromDataDir(this.dataDir, {
+      title,
+      goal,
+      direction: this.config.direction,
+      allowPeerChat: this.config.allow_peer_chat,
+    });
 
     const panelPath = writeDashboardHtmlFile(targetPath, snapshot);
 
@@ -695,7 +801,6 @@ class RelayMcpServerState {
       totalLegs: snapshot.totalLegs,
       promotedLegs: snapshot.promotedLegs,
       alertsCount: snapshot.alerts.length,
-      isDemo,
     };
   }
 
@@ -706,12 +811,21 @@ class RelayMcpServerState {
     if (this.totalLegs >= this.config.maxTotalLegs) {
       throw new Error(`Max total legs reached (${this.config.maxTotalLegs})`);
     }
-    const remainingBudgetUsd = this.config.globalBudgetUsd - this.spentBudgetUsd;
+    if (this.activeLegs.size >= this.config.concurrency) {
+      throw new Error(
+        `Concurrency limit reached (${this.activeLegs.size}/${this.config.concurrency})`,
+      );
+    }
+    const remainingBudgetUsd =
+      this.config.globalBudgetUsd - this.spentBudgetUsd - this.reservedBudgetUsd;
     if (remainingBudgetUsd <= 0) {
       throw new Error(`Global budget exhausted ($${this.config.globalBudgetUsd})`);
     }
 
+    const reservedBudgetUsd = Math.min(this.config.legBudgetUsd, remainingBudgetUsd);
     const workerId = typeof args.workerId === 'number' ? Math.floor(args.workerId) : 0;
+    const ownerConversationId = normalizeConversationId(args.ownerConversationId);
+    const workerConversationId = normalizeConversationId(args.workerConversationId);
     const legIndex = this.legCounter++;
     this.totalLegs++;
     const legId = `leg-${legIndex}-w${workerId}-${crypto.randomUUID().slice(0, 8)}`;
@@ -723,13 +837,29 @@ class RelayMcpServerState {
     fs.mkdirSync(workspaceDir, { recursive: true });
 
     const bestBefore = this.store.getBest();
-    const sampledResult = this.store.sampleForNextLeg(this.config.backtrackProb);
-    const sampled = sampledResult.snapshot ?? bestBefore;
+    let sampled: ArtifactSnapshot | null = null;
+    let backtracked = false;
+    if ((this.config.mode ?? 'relay') === 'fleet' && this.initialSeedArtifactId) {
+      sampled = this.store.getById(this.initialSeedArtifactId) ?? bestBefore;
+      backtracked = false;
+    } else {
+      const sampledResult = this.store.sampleForNextLeg(this.config.backtrackProb);
+      sampled = sampledResult.snapshot ?? bestBefore;
+      backtracked = sampledResult.backtracked;
+    }
     this.store.materializeCleanWorkspace(sampled, workspaceDir);
     const baselineFiles = readArtifactFiles(workspaceDir, this.config.artifactPaths);
 
     const baselineScore = sampled ? sampled.score : null;
-    const targetBaseline = baselineScore !== null && Number.isFinite(baselineScore) ? baselineScore : 0;
+    if (
+      this.initialSeedScore === null &&
+      typeof baselineScore === 'number' &&
+      Number.isFinite(baselineScore)
+    ) {
+      this.initialSeedScore = baselineScore;
+    }
+    const baselineKnown = baselineScore !== null && Number.isFinite(baselineScore);
+    const targetBaseline = baselineKnown ? baselineScore : 0;
     const target: TargetAssignment = generateTarget({
       baselineScore: targetBaseline,
       direction: this.config.direction,
@@ -738,6 +868,7 @@ class RelayMcpServerState {
       totalWorkers: Math.max(1, this.config.concurrency),
       theoreticalOptimum: this.config.theoreticalOptimum,
       baseAggressiveness: this.config.targetAggressiveness,
+      baselineKnown,
     });
 
     const record: ActiveLegRecord = {
@@ -748,16 +879,21 @@ class RelayMcpServerState {
       parentArtifactId: sampled?.id ?? null,
       baselineScore,
       baselineFiles,
-      backtracked: sampledResult.backtracked,
+      backtracked,
       target,
+      reservedBudgetUsd,
+      ...(ownerConversationId ? { ownerConversationId } : {}),
+      ...(workerConversationId ? { workerConversationId } : {}),
       startedAt: new Date().toISOString(),
       startMs: Date.now(),
     };
     this.activeLegs.set(legId, record);
+    this.reservedBudgetUsd += reservedBudgetUsd;
     try {
       this.persistActiveLegState();
     } catch (err) {
       this.activeLegs.delete(legId);
+      this.reservedBudgetUsd = Math.max(0, this.reservedBudgetUsd - reservedBudgetUsd);
       this.syncActiveLegState();
       safeWipeDir(workspaceDir);
       throw new Error(
@@ -765,6 +901,7 @@ class RelayMcpServerState {
       );
     }
 
+    const suspiciousFiles = detectSuspiciousTuningFiles(Object.keys(baselineFiles));
     return {
       legId,
       workerId,
@@ -773,9 +910,12 @@ class RelayMcpServerState {
       parentArtifactId: record.parentArtifactId,
       baselineScore,
       target,
-      budgetUsd: Math.min(this.config.legBudgetUsd, remainingBudgetUsd),
+      budgetUsd: reservedBudgetUsd,
       timeoutMs: this.config.legTimeoutMs,
-      peerMessages: [], // strict isolation by default
+      peerMessages: this.config.allow_peer_chat
+        ? this.peerMessages.map((m) => ({ ...m }))
+        : [],
+      ...(suspiciousFiles.length > 0 ? { suspiciousFiles } : {}),
     };
   }
 
@@ -807,9 +947,8 @@ class RelayMcpServerState {
     });
     let lastFiniteScore = 0;
 
-    const initialBaseline = record?.baselineScore;
+    const initialBaseline = this.initialSeedScore ?? record?.baselineScore;
     if (
-      priorEntries.length === 0 &&
       typeof initialBaseline === 'number' &&
       Number.isFinite(initialBaseline)
     ) {
@@ -818,7 +957,7 @@ class RelayMcpServerState {
         score: initialBaseline,
         diffLines: 0,
         isStructuralChange: false,
-        actionSummary: `baseline before ${legId || 'external'}`,
+        actionSummary: `baseline for run before ${legId || 'external'}`,
       });
       lastFiniteScore = initialBaseline;
     }
@@ -873,83 +1012,125 @@ class RelayMcpServerState {
       throw new Error(`Unknown legId "${legId}" and no workspaceDir provided`);
     }
 
-    const costUsd = typeof args.costUsd === 'number' && Number.isFinite(args.costUsd) && args.costUsd > 0
-      ? args.costUsd
-      : 0;
+    const boundEpoch = this.runEpoch;
+    const boundDataDir = this.dataDir;
+    const boundStore = this.store;
+
+    const hasExplicitValidCost =
+      typeof args.costUsd === 'number' && Number.isFinite(args.costUsd) && args.costUsd >= 0;
+    const costUsd = hasExplicitValidCost ? (args.costUsd as number) : 0;
+    const costWarning = hasExplicitValidCost
+      ? undefined
+      : 'costUsd was not reported; defaulting to 0 and host spend is not metered.';
     const architectureTag = typeof args.architectureTag === 'string' ? args.architectureTag : undefined;
+    const rationale =
+      typeof args.rationale === 'string' && args.rationale.trim()
+        ? args.rationale.trim().slice(0, 500)
+        : undefined;
+    const rawPeerMessage =
+      typeof args.peerMessage === 'string' && args.peerMessage.trim()
+        ? args.peerMessage.trim().slice(0, 500)
+        : undefined;
+    if (rawPeerMessage !== undefined && !this.config.allow_peer_chat) {
+      throw new Error('peerMessage is rejected while allow_peer_chat is false.');
+    }
     const explicitObservations = validateJudgeObservations(args.observations);
+    const ownerConversationId = record?.ownerConversationId;
+    const workerConversationId =
+      normalizeConversationId(args.workerConversationId) ?? record?.workerConversationId;
 
     let wiped = false;
     let judgeDecision: JudgeDecision | null = null;
     const isOwnedWorkspace = record !== undefined || this.isOwnedWorkspaceDir(workspaceDir);
 
-    try {
-      const target: TargetAssignment = record?.target ?? {
-        workerId: 0,
-        legIndex: this.legCounter,
-        baselineScore: 0,
-        targetScore: 0,
-        aggressiveness: this.config.targetAggressiveness,
-        profile: 'balanced',
-        direction: this.config.direction,
-        rationale: 'external leg commit',
+    const buildStoppedResult = (evalResult: EvalResult | null): unknown => {
+      const entry: LegLogEntry = {
+        legId: legId || 'external',
+        legIndex: record?.legIndex ?? this.legCounter,
+        workerId: record?.workerId ?? 0,
+        ...(ownerConversationId ? { ownerConversationId } : {}),
+        ...(workerConversationId ? { workerConversationId } : {}),
+        parentArtifactId: record?.parentArtifactId ?? null,
+        publishedArtifactId: null,
+        backtracked: record?.backtracked ?? false,
+        peerChatEnabled: this.config.allow_peer_chat,
+        diffSummary: currentDiffSummary,
+        target: currentTarget,
+        evalResult,
+        judgeDecision: null,
+        costUsd,
+        finalScore: null,
+        improved: false,
+        wiped: true,
+        tampered: evalResult?.tampered ?? false,
+        startedAt: record?.startedAt ?? new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+        durationMs: record ? Date.now() - record.startMs : 0,
+        status: 'aborted',
       };
+      if (this.runEpoch === boundEpoch) {
+        this.logger.append(entry);
+        this.tryWriteRunReport();
+      }
+      return {
+        entry,
+        evalResult,
+        publishedArtifact: null,
+        improved: false,
+        error: 'stop_requested',
+      };
+    };
 
+    const currentTarget: TargetAssignment = record?.target ?? {
+      workerId: 0,
+      legIndex: this.legCounter,
+      baselineScore: 0,
+      targetScore: 0,
+      aggressiveness: this.config.targetAggressiveness,
+      profile: 'balanced',
+      direction: this.config.direction,
+      rationale: 'external leg commit',
+    };
+    let currentDiffSummary = 'no changes';
+
+    const commitToken = crypto.randomUUID();
+    const commitController = new AbortController();
+    this.commitControllers.set(commitToken, commitController);
+
+    try {
       const baselineFiles = record
         ? record.baselineFiles
         : (() => {
-            const best = this.store.getBest();
+            const best = boundStore.getBest();
             return best ? readArtifactFiles(best.snapshotDir, best.artifactPaths) : {};
           })();
       const candidateFiles = readArtifactFiles(workspaceDir, this.config.artifactPaths);
-      const diffSummary = computeSimpleDiffSummary(baselineFiles, candidateFiles);
+      currentDiffSummary = computeSimpleDiffSummary(baselineFiles, candidateFiles);
 
-      if (this.isStopRequested()) {
+      if (this.isStopRequested(boundDataDir)) {
         this.spentBudgetUsd += costUsd;
-        const entry: LegLogEntry = {
-          legId: legId || 'external',
-          legIndex: record?.legIndex ?? this.legCounter,
-          workerId: record?.workerId ?? 0,
-          parentArtifactId: record?.parentArtifactId ?? null,
-          publishedArtifactId: null,
-          backtracked: record?.backtracked ?? false,
-          peerChatEnabled: this.config.allow_peer_chat,
-          diffSummary,
-          target,
-          evalResult: null,
-          judgeDecision: null,
-          costUsd,
-          finalScore: null,
-          improved: false,
-          wiped: true,
-          tampered: false,
-          startedAt: record?.startedAt ?? new Date().toISOString(),
-          finishedAt: new Date().toISOString(),
-          durationMs: record ? Date.now() - record.startMs : 0,
-          status: 'aborted',
-        };
-
-        this.logger.append(entry);
-        this.tryWriteRunReport();
-        return {
-          entry,
-          evalResult: null,
-          publishedArtifact: null,
-          improved: false,
-          error: 'stop_requested',
-        };
+        return buildStoppedResult(null);
       }
 
-      const evalResult = await runIsolatedEval({
+      const evalResult = await this.evalFn({
         evalCommand: this.config.evalCommand,
         workspaceDir,
         artifactPaths: this.config.artifactPaths,
         timeoutMs: this.config.legTimeoutMs,
+        evalHarnessDir: this.config.evalHarnessDir,
+        isolateEnv: this.config.isolateEnv,
+        signal: commitController.signal,
       });
 
-      this.spentBudgetUsd += costUsd;
+      if (this.runEpoch === boundEpoch) {
+        this.spentBudgetUsd += costUsd;
+      }
+      if (this.runEpoch !== boundEpoch || this.isStopRequested(boundDataDir)) {
+        return buildStoppedResult(evalResult);
+      }
+
       const tampered = evalResult.tampered;
-      const currentBest = this.store.getBest();
+      const currentBest = boundStore.getBest();
       const evalValid =
         evalResult.exitCode === 0 &&
         !tampered &&
@@ -961,20 +1142,23 @@ class RelayMcpServerState {
       // Invalid evaluations (tamper, non-zero exit, timeout, cancellation) are
       // terminal failures. Do not fabricate a score observation or let the
       // stall judge reclassify them as an aborted/wiped leg.
-      if (evalValid) {
+      if (evalValid && this.config.judge.enabled) {
         const effectiveObservations = explicitObservations ?? this.buildAutoJudgeObservations({
           legId,
           record,
-          diffSummary,
+          diffSummary: currentDiffSummary,
           evalResult,
           evalValid,
           architectureTag,
         });
-        judgeDecision = await this.judge.evaluate(
+        judgeDecision = await this.activeJudge.evaluate(
           effectiveObservations,
           this.config.judge,
           this.config.direction,
         );
+        if (this.runEpoch !== boundEpoch || this.isStopRequested(boundDataDir)) {
+          return buildStoppedResult(evalResult);
+        }
         if (judgeDecision.shouldWipe) {
           wiped = true;
         }
@@ -984,7 +1168,7 @@ class RelayMcpServerState {
 
       let publishedArtifact = null;
       if (wouldImprove && !wiped) {
-        publishedArtifact = this.store.publish({
+        publishedArtifact = boundStore.publish({
           legId: legId || 'external',
           workerId: record?.workerId ?? 0,
           parentArtifactId: record?.parentArtifactId ?? null,
@@ -993,18 +1177,51 @@ class RelayMcpServerState {
           artifactPaths: this.config.artifactPaths,
           architectureTag,
         });
+        if (this.config.allow_peer_chat) {
+          this.pushPeerMessage({
+            id: crypto.randomUUID(),
+            fromWorkerId: record?.workerId ?? 0,
+            toWorkerId: 'broadcast',
+            legId: legId || 'external',
+            content: `New best score ${evalResult.score} (tag: ${architectureTag ?? 'default'})`,
+            timestamp: new Date().toISOString(),
+          });
+        }
+        if (this.config.pruneKeepCount !== undefined) {
+          boundStore.pruneOldSnapshots(this.config.pruneKeepCount);
+        } else if (
+          (this.config.mode ?? 'relay') !== 'fleet' &&
+          boundStore.getHistoryCount() > Math.max(this.config.topK * 4, 24)
+        ) {
+          boundStore.pruneOldSnapshots(Math.max(this.config.topK, 5));
+        }
       }
 
+      if (rawPeerMessage !== undefined && this.config.allow_peer_chat) {
+        this.pushPeerMessage({
+          id: crypto.randomUUID(),
+          fromWorkerId: record?.workerId ?? 0,
+          toWorkerId: 'broadcast',
+          legId: legId || 'external',
+          content: rawPeerMessage,
+          timestamp: new Date().toISOString(),
+        });
+      }
+
+      const suspiciousFiles = detectSuspiciousTuningFiles(Object.keys(candidateFiles));
       const entry: LegLogEntry = {
         legId: legId || 'external',
         legIndex: record?.legIndex ?? this.legCounter,
         workerId: record?.workerId ?? 0,
+        ...(ownerConversationId ? { ownerConversationId } : {}),
+        ...(workerConversationId ? { workerConversationId } : {}),
         parentArtifactId: record?.parentArtifactId ?? null,
         publishedArtifactId: publishedArtifact?.id ?? null,
         backtracked: record?.backtracked ?? false,
         peerChatEnabled: this.config.allow_peer_chat,
-        diffSummary,
-        target,
+        diffSummary: currentDiffSummary,
+        ...(rationale !== undefined ? { rationale } : {}),
+        target: currentTarget,
         evalResult,
         judgeDecision,
         costUsd,
@@ -1022,10 +1239,19 @@ class RelayMcpServerState {
 
       this.logger.append(entry);
       this.tryWriteRunReport();
-      return { entry, evalResult, publishedArtifact, judgeDecision };
+      return {
+        entry,
+        evalResult,
+        publishedArtifact,
+        judgeDecision,
+        ...(costWarning ? { costWarning } : {}),
+        ...(suspiciousFiles.length > 0 ? { suspiciousFiles } : {}),
+      };
     } finally {
-      if (record) {
+      this.commitControllers.delete(commitToken);
+      if (record && this.runEpoch === boundEpoch) {
         this.activeLegs.delete(record.legId);
+        this.reservedBudgetUsd = Math.max(0, this.reservedBudgetUsd - record.reservedBudgetUsd);
         this.syncActiveLegState();
       }
       if (isOwnedWorkspace) {
@@ -1034,6 +1260,50 @@ class RelayMcpServerState {
     }
   }
 }
+
+const JUDGE_CONFIG_SCHEMA = {
+  type: 'object',
+  properties: {
+    enabled: { type: 'boolean' },
+    minObservations: { type: 'integer', minimum: 1 },
+    patienceSteps: { type: 'integer', minimum: 1 },
+    minImprovementEpsilon: { type: 'number', minimum: 0 },
+    microTuneRatioThreshold: { type: 'number', minimum: 0, maximum: 1 },
+    backend: { type: 'string', enum: ['heuristic', 'cli'] },
+    cliCommand: { type: 'string' },
+    cliArgs: { type: 'array', items: { type: 'string' } },
+    cliTimeoutMs: { type: 'number' },
+    relativeEpsilon: { type: 'boolean' },
+  },
+};
+
+const CONFIG_PROPERTIES_SCHEMA = {
+  evalCommand: {
+    type: 'string',
+    description:
+      'Deterministic evaluation command. Runs via sh -c on POSIX and cmd.exe /d /s /c "<cmd>" on Windows (keep quoting compatible with host shell).',
+  },
+  artifactPaths: { type: 'array', items: { type: 'string' } },
+  direction: { type: 'string', enum: ['min', 'max'] },
+  concurrency: { type: 'integer', minimum: 1, maximum: 10 },
+  allow_peer_chat: { type: 'boolean' },
+  backtrackProb: { type: 'number', minimum: 0, maximum: 1 },
+  topK: { type: 'integer', minimum: 1 },
+  legTimeoutMs: { type: 'number' },
+  spawnHoldMs: { type: 'number', minimum: 0, maximum: 300000 },
+  legBudgetUsd: { type: 'number', minimum: 0 },
+  globalBudgetUsd: { type: 'number', minimum: 0 },
+  maxTotalLegs: { type: 'integer', minimum: 1 },
+  theoreticalOptimum: { type: 'number' },
+  targetAggressiveness: { type: 'number' },
+  seed: { type: 'integer' },
+  mode: { type: 'string', enum: ['relay', 'fleet'] },
+  evalHarnessDir: { type: 'string' },
+  isolateEnv: { type: 'boolean' },
+  verifySeed: { type: 'boolean' },
+  pruneKeepCount: { type: 'integer', minimum: 1 },
+  judge: JUDGE_CONFIG_SCHEMA,
+};
 
 const TOOL_DEFINITIONS = [
   {
@@ -1044,35 +1314,27 @@ const TOOL_DEFINITIONS = [
       properties: {
         dataDir: { type: 'string', description: 'Directory for config, artifact store, workspaces, and logs.' },
         seedDir: { type: 'string', description: 'Optional directory containing initial clean artifact files.' },
-        initialScore: { type: 'number', description: 'Baseline score for seeded artifact.' },
+        initialScore: { type: 'number', description: 'Baseline score for seeded artifact (when omitted or verifySeed=true, evalCommand is run to verify it).' },
         architectureTag: { type: 'string', description: 'Optional architecture tag for seeded artifact.' },
-        config: { type: 'object', description: 'Partial RelaySwarmConfig overrides.' },
+        config: {
+          type: 'object',
+          description: 'Partial RelaySwarmConfig overrides.',
+          properties: CONFIG_PROPERTIES_SCHEMA,
+        },
       },
     },
   },
   {
     name: 'relay_configure',
-    description: 'Read or update relay-swarm configuration (allow_peer_chat, concurrency, direction, backtrackProb, legTimeoutMs, legBudgetUsd, globalBudgetUsd, evalCommand, etc.).',
+    description: 'Read or update relay-swarm configuration (allow_peer_chat, concurrency, direction, backtrackProb, mode, evalHarnessDir, isolateEnv, verifySeed, pruneKeepCount, judge, etc.).',
     inputSchema: {
       type: 'object',
-      properties: {
-        allow_peer_chat: { type: 'boolean' },
-        concurrency: { type: 'number' },
-        direction: { type: 'string', enum: ['min', 'max'] },
-        backtrackProb: { type: 'number' },
-        legTimeoutMs: { type: 'number' },
-        legBudgetUsd: { type: 'number' },
-        globalBudgetUsd: { type: 'number' },
-        maxTotalLegs: { type: 'number' },
-        topK: { type: 'number' },
-        evalCommand: { type: 'string' },
-        artifactPaths: { type: 'array', items: { type: 'string' } },
-      },
+      properties: CONFIG_PROPERTIES_SCHEMA,
     },
   },
   {
     name: 'relay_status',
-    description: 'Return current best artifact, score, Top-K count, spent/remaining budget, and total legs.',
+    description: 'Return current best artifact, score, Top-K count, spent/reserved/remaining budget, mode, isolation status, plasticity warning, and total legs.',
     inputSchema: {
       type: 'object',
       properties: {},
@@ -1090,24 +1352,29 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'relay_next_leg_spec',
-    description: 'Prepare the next clean isolated leg spec (workspace materialized from sampled Top-K/best artifact + dynamic aggressive target score).',
+    description: 'Prepare the next clean isolated leg spec (workspace materialized from sampled Top-K/best or fleet seed artifact + dynamic aggressive target score).',
     inputSchema: {
       type: 'object',
       properties: {
         workerId: { type: 'number', description: 'Optional worker slot ID.' },
+        ownerConversationId: { type: 'string', description: 'Optional caller conversation ID used to scope Stop-hook reminders to the owning conversation.' },
+        workerConversationId: { type: 'string', description: 'Optional subagent conversation ID for this worker leg so clicking the bee opens its real conversation.' },
       },
     },
   },
   {
     name: 'relay_commit_leg',
-    description: 'Evaluate a finished leg workspace via runIsolatedEval, run the stall judge (auto-deriving observations from run history when omitted), publish improved artifacts unless stalled, wipe workspace, append a log entry, and return judgeDecision.',
+    description: 'Evaluate a finished leg workspace via runIsolatedEval, run the configured stall judge (when judge.enabled is true; auto-deriving observations from run history when omitted), publish improved artifacts unless stalled, wipe workspace, append a log entry, and return judgeDecision.',
     inputSchema: {
       type: 'object',
       properties: {
         legId: { type: 'string', description: 'Leg ID returned by relay_next_leg_spec.' },
         workspaceDir: { type: 'string', description: 'Optional explicit workspace dir fallback.' },
-        costUsd: { type: 'number', description: 'Actual cost spent during this leg.' },
+        workerConversationId: { type: 'string', description: 'Optional subagent conversation ID recorded on the leg log entry (falls back to the ID passed at relay_next_leg_spec).' },
+        costUsd: { type: 'number', description: 'Actual cost spent during this leg (emits costWarning when omitted).' },
         architectureTag: { type: 'string', description: 'Optional tag describing the approach tried.' },
+        rationale: { type: 'string', description: 'Optional short rationale recorded in leg logs.' },
+        peerMessage: { type: 'string', description: 'Optional peer broadcast message (accepted only when allow_peer_chat is true; truncated to 500 chars).' },
         observations: {
           type: 'array',
           description: 'Optional explicit JudgeObservation trajectory. When omitted or empty, the server derives observations from current-run logs and this evaluation.',
@@ -1154,7 +1421,6 @@ const TOOL_DEFINITIONS = [
       type: 'object',
       properties: {
         outputPath: { type: 'string', description: 'Optional output HTML file path (default: <dataDir>/logs/relay-panel.html).' },
-        demo: { type: 'boolean', description: 'Optional: when true, render the demo snapshot directly; when false, disable demo fallback on empty data.' },
         title: { type: 'string', description: 'Optional dashboard title override.' },
         goal: { type: 'string', description: 'Optional dashboard goal description override.' },
       },
@@ -1336,7 +1602,7 @@ export function startMcpServer(initialDataDir?: string): void {
   rl.on('close', () => {
     void (async () => {
       if (inFlight.size > 0) {
-        await Promise.allSettled([...inFlight]);
+        await Promise.allSettled(inFlight);
       }
       state.dispose();
       process.exit(0);

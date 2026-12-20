@@ -11,13 +11,16 @@
 
 export type Direction = 'min' | 'max';
 
-//@ requires Number.isFinite(candidate) && Number.isFinite(baseline)
-//@ ensures result === (direction === 'min' ? candidate < baseline : candidate > baseline)
+//@ ensures (!Number.isFinite(candidate) ==> result === false)
+//@ ensures (Number.isFinite(candidate) && !Number.isFinite(baseline) ==> result === true)
+//@ ensures (Number.isFinite(candidate) && Number.isFinite(baseline) ==> result === (direction === 'min' ? candidate < baseline : candidate > baseline))
 export function isBetterScore(
   candidate: number,
   baseline: number,
   direction: Direction
 ): boolean {
+  if (!Number.isFinite(candidate)) return false;
+  if (!Number.isFinite(baseline)) return true;
   return direction === 'min' ? candidate < baseline : candidate > baseline;
 }
 
@@ -74,10 +77,12 @@ export function nextLegId(current: number): number {
   return current + 1;
 }
 
-//@ invariant bestId >= 0
+//@ requires bestId >= 0
 //@ requires pool.includes(bestId)
 //@ ensures result.includes(bestId)
 //@ ensures result.every((id) => pool.includes(id))
+//@ ensures keep.every((id) => pool.includes(id) ==> result.includes(id))
+//@ ensures result.length <= pool.length
 export function pruneSnapshotIds(
   pool: readonly number[],
   keep: readonly number[],

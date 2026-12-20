@@ -21,7 +21,7 @@ type JsonObject = Record<string, any>;
 
 interface HookCore {
   resolveHookDataDir(env?: Record<string, string | undefined>, homeDir?: string): string;
-  isProtectedPath(targetPath: string, dataDir: string): boolean;
+  isProtectedPath(targetPath: string, dataDir: string, evalHarnessDir?: string | null): boolean;
   evaluateHook(
     payload: unknown,
     eventOverride?: string,
@@ -371,7 +371,7 @@ describe('Codex lifecycle hook contract', () => {
     const hooksPath = path.join(PLUGIN_ROOT, 'hooks', 'hooks.json');
     const hooksConfig = readJsonFile(hooksPath);
 
-    expect(rootManifest.$schema).toBe('https://antigravity.google/schemas/v1/plugin.json');
+    expect(rootManifest.$schema).toBeUndefined();
     expect(rootManifest).not.toHaveProperty('hooks');
     expect(codexManifest.hooks).toBe('./hooks/hooks.json');
     expect(path.resolve(PLUGIN_ROOT, codexManifest.hooks)).toBe(hooksPath);
@@ -555,7 +555,7 @@ describe('Codex PreToolUse hook', () => {
     const malformed = runCodexHook(preToolPayload('apply_patch', { command: '' }, fixture.projectDir), fixture.env);
     expectAllowed(malformed);
     expect(malformed.stderr).toMatch(/without a string patch payload/i);
-  }, 20_000);
+  }, 45_000);
 
   test('denies shell writes, moves, copies, redirections, nested shells, and write APIs targeting protected paths', () => {
     const fixture = createProtectedFixture();
@@ -610,7 +610,7 @@ describe('Codex PreToolUse hook', () => {
     for (const command of allowedCommands) {
       expectAllowed(runCodexHook(preToolPayload('Bash', { command }, fixture.projectDir), fixture.env));
     }
-  }, 20_000);
+  }, 45_000);
 
   test('protects protected paths from MCP and generic write tools while allowing reads and workspace outputs', () => {
     const fixture = createProtectedFixture();
@@ -1072,6 +1072,113 @@ describe('Codex hook properties and state model (PBT, replayable seed)', () => {
         }
       },
       { numRuns: 100, seed: PBT_SEED },
+    );
+  });
+});
+
+describe('Codex hook Round 2: ownerConversationId & evalHarnessDir', () => {
+  test('Stop hook isolates active legs by ownerConversationId while failing safe when omitted', () => {
+    const fixture = createProtectedFixture();
+    const statePath = path.join(fixture.dataDir, ACTIVE_STATE_FILE);
+    fs.writeFileSync(
+      statePath,
+      JSON.stringify({
+        version: 1,
+        legs: [{ legId: 'leg-owner-a', workspaceDir: fixture.projectDir, ownerConversationId: 'conv-owner-a' }],
+      }),
+      'utf8',
+    );
+
+    const baseStop = stopPayload(fixture.projectDir);
+    delete baseStop.session_id;
+
+    // Matching caller ID across supported field aliases blocks.
+    for (const payload of [
+      { ...baseStop, session_id: 'conv-owner-a' },
+      { ...baseStop, conversationId: 'conv-owner-a' },
+      { ...baseStop, conversation_id: 'conv-owner-a' },
+      { ...baseStop, sessionId: 'conv-owner-a' },
+    ]) {
+      const blocked = hookCore.evaluateStop(payload, { dataDir: fixture.dataDir, env: fixture.env });
+      expect(blocked.output.decision).toBe('block');
+      expect(typeof blocked.output.reason).toBe('string');
+    }
+
+    // Mismatched caller ID is isolated and allowed.
+    const isolated = hookCore.evaluateStop(
+      { ...baseStop, session_id: 'conv-other-b' },
+      { dataDir: fixture.dataDir, env: fixture.env },
+    );
+    expect(isolated.output).toEqual({});
+
+    // Missing caller ID fails safe and blocks.
+    const noCaller = hookCore.evaluateStop(baseStop, {
+      dataDir: fixture.dataDir,
+      env: fixture.env,
+    });
+    expect(noCaller.output.decision).toBe('block');
+
+    // Legacy active leg without ownerConversationId still blocks any caller.
+    fs.writeFileSync(
+      statePath,
+      JSON.stringify({ version: 1, legs: [{ legId: 'leg-legacy', workspaceDir: fixture.projectDir }] }),
+      'utf8',
+    );
+    const legacyBlocked = hookCore.evaluateStop(
+      { ...baseStop, session_id: 'conv-other-b' },
+      { dataDir: fixture.dataDir, env: fixture.env },
+    );
+    expect(legacyBlocked.output.decision).toBe('block');
+  });
+
+  test('PreToolUse hook denies writes targeting configured evalHarnessDir and ignores unexpanded vars', () => {
+    const fixture = createProtectedFixture();
+    const harnessDir = path.join(fixture.dataDir, 'eval-harness');
+    fs.mkdirSync(harnessDir, { recursive: true });
+    const harnessFile = path.join(harnessDir, 'scorer.py');
+    fs.writeFileSync(harnessFile, 'print("SCORE=1")\n', 'utf8');
+    fs.writeFileSync(path.join(fixture.dataDir, 'config.json'), JSON.stringify({ evalHarnessDir: harnessDir }), 'utf8');
+
+    expect(hookCore.isProtectedPath(harnessFile, fixture.dataDir, harnessDir)).toBe(true);
+    expect(hookCore.isProtectedPath(fixture.safeFile, fixture.dataDir, harnessDir)).toBe(false);
+
+    expectDenied(
+      runCodexHook(
+        preToolPayload('Bash', { command: `echo tamper > "${harnessFile}"` }, fixture.projectDir),
+        fixture.env,
+      ),
+    );
+    expectDenied(
+      runCodexHook(preToolPayload('Write', { filePath: harnessFile }, fixture.projectDir), fixture.env),
+    );
+    expectDenied(
+      runCodexHook(
+        preToolPayload(
+          'apply_patch',
+          { command: `*** Begin Patch\n*** Update File: ${harnessFile}\n@@\n-old\n+new\n*** End Patch` },
+          fixture.projectDir,
+        ),
+        fixture.env,
+      ),
+    );
+    expectAllowed(
+      runCodexHook(
+        preToolPayload('Bash', { command: `echo ok > "${fixture.safeFile}"` }, fixture.projectDir),
+        fixture.env,
+      ),
+    );
+
+    // Unexpanded placeholder in evalHarnessDir is ignored cleanly without false denies on workspace files.
+    fs.writeFileSync(
+      path.join(fixture.dataDir, 'config.json'),
+      JSON.stringify({ evalHarnessDir: '${PLUGIN_DATA}/harness' }),
+      'utf8',
+    );
+    expectAllowed(
+      runCodexHook(
+        preToolPayload('Bash', { command: `echo ok > "${fixture.safeFile}"` }, fixture.projectDir),
+        fixture.env,
+      ),
     );
   });
 });

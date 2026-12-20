@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
+import { buildSanitizedEnv, terminateProcessTree } from "./evaluator.ts";
 import {
   scoreDelta,
   type JudgeConfig,
@@ -116,6 +117,15 @@ export class HeuristicStallJudge implements JudgeBackend {
     config: JudgeConfig,
     direction: OptimizationDirection,
   ): Promise<JudgeDecision> {
+    if (!config.enabled) {
+      return {
+        verdict: "continue",
+        reason: "Stall judge disabled by config.",
+        confidence: 1.0,
+        shouldWipe: false,
+      };
+    }
+
     if (observations.length < config.minObservations) {
       return {
         verdict: "continue",
@@ -152,7 +162,11 @@ export class HeuristicStallJudge implements JudgeBackend {
       bestRecent !== null && referenceScore !== null
         ? scoreDelta(bestRecent, referenceScore, direction)
         : 0;
-    const isStagnant = recentImprovement <= config.minImprovementEpsilon;
+    const effectiveEpsilon =
+      config.relativeEpsilon && referenceScore !== null
+        ? config.minImprovementEpsilon * Math.max(1, Math.abs(referenceScore))
+        : config.minImprovementEpsilon;
+    const isStagnant = recentImprovement <= effectiveEpsilon;
 
     const nonStructuralCount = recent.filter((obs) => !obs.isStructuralChange).length;
     const microTuneRatio = recent.length > 0 ? nonStructuralCount / recent.length : 0;
@@ -160,7 +174,7 @@ export class HeuristicStallJudge implements JudgeBackend {
     if (microTuneRatio >= config.microTuneRatioThreshold && isStagnant) {
       return {
         verdict: "stall_micro_tuning",
-        reason: `Micro-tuning ratio ${microTuneRatio.toFixed(2)} >= ${config.microTuneRatioThreshold.toFixed(2)} over last ${recent.length} steps with stagnant improvement (${recentImprovement.toFixed(6)} <= ${config.minImprovementEpsilon}).`,
+        reason: `Micro-tuning ratio ${microTuneRatio.toFixed(2)} >= ${config.microTuneRatioThreshold.toFixed(2)} over last ${recent.length} steps with stagnant improvement (${recentImprovement.toFixed(6)} <= ${effectiveEpsilon}).`,
         confidence: Math.min(1, 0.7 + 0.3 * microTuneRatio),
         shouldWipe: true,
       };
@@ -169,7 +183,7 @@ export class HeuristicStallJudge implements JudgeBackend {
     if (recent.length >= windowSize && isStagnant) {
       return {
         verdict: "stall_plateau",
-        reason: `Score plateau detected over last ${recent.length} steps (improvement ${recentImprovement.toFixed(6)} <= ${config.minImprovementEpsilon}).`,
+        reason: `Score plateau detected over last ${recent.length} steps (improvement ${recentImprovement.toFixed(6)} <= ${effectiveEpsilon}).`,
         confidence: 0.85,
         shouldWipe: true,
       };
@@ -317,6 +331,15 @@ export class ModelStallJudge implements JudgeBackend {
     config: JudgeConfig,
     direction: OptimizationDirection,
   ): Promise<JudgeDecision> {
+    if (!config.enabled) {
+      return {
+        verdict: "continue",
+        reason: "Stall judge disabled by config.",
+        confidence: 1.0,
+        shouldWipe: false,
+      };
+    }
+
     if (observations.length < config.minObservations) {
       return {
         verdict: "continue",
@@ -356,6 +379,8 @@ export interface CliJudgeOptions {
   maxPromptBytes?: number;
   /** Optional environment variables merged over `process.env` when spawning the CLI. */
   env?: Record<string, string>;
+  /** When true, strip credential/token environment variables before spawning the CLI. */
+  isolateEnv?: boolean;
 }
 
 /**
@@ -449,20 +474,7 @@ function truncatePromptUtf8(prompt: string, maxBytes: number): string {
 function killProcessGroup(
   child: ChildProcessByStdio<Writable, Readable, Readable>,
 ): void {
-  const pid = child.pid;
-  if (process.platform !== "win32" && typeof pid === "number" && pid > 0) {
-    try {
-      process.kill(-pid, "SIGKILL");
-      return;
-    } catch {
-      // Process group may already have exited; fall back to direct child kill.
-    }
-  }
-  try {
-    child.kill("SIGKILL");
-  } catch {
-    // Child already exited.
-  }
+  void terminateProcessTree(child, "SIGKILL");
 }
 
 function invokeCliPrompt(
@@ -471,15 +483,21 @@ function invokeCliPrompt(
   timeoutMs: number,
   maxPromptBytes: number,
   env: Record<string, string> | undefined,
+  isolateEnv: boolean,
   prompt: string,
 ): Promise<string> {
   const boundedPrompt = truncatePromptUtf8(prompt, maxPromptBytes);
+  const spawnEnv = isolateEnv
+    ? buildSanitizedEnv(process.env, env)
+    : env
+      ? { ...process.env, ...env }
+      : undefined;
   return new Promise<string>((resolve, reject) => {
     let settled = false;
     const child = spawn(command, args, {
       stdio: ["pipe", "pipe", "pipe"],
       detached: process.platform !== "win32",
-      ...(env ? { env: { ...process.env, ...env } } : {}),
+      ...(spawnEnv ? { env: spawnEnv } : {}),
     });
 
     const stdoutChunks: Buffer[] = [];
@@ -560,8 +578,9 @@ export function createCliJudgeBackend(
       ? Math.floor(rawMaxPromptBytes)
       : DEFAULT_CLI_JUDGE_MAX_PROMPT_BYTES;
   const env = options.env ? { ...options.env } : undefined;
+  const isolateEnv = options.isolateEnv === true;
 
   return new ModelStallJudge((prompt) =>
-    invokeCliPrompt(command, args, timeoutMs, maxPromptBytes, env, prompt),
+    invokeCliPrompt(command, args, timeoutMs, maxPromptBytes, env, isolateEnv, prompt),
   );
 }

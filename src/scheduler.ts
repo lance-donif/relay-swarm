@@ -16,12 +16,12 @@ import type {
 } from './types.ts';
 import { isBetterScore } from './types.ts';
 import { DEFAULT_CONFIG, validateConfig } from './config.ts';
-import { ArtifactStore } from './artifact-store.ts';
+import type { ArtifactStore } from './artifact-store.ts';
 import { generateTarget } from './target-generator.ts';
 import { runIsolatedEval } from './evaluator.ts';
 import type { JudgeBackend } from './judge.ts';
 import { HeuristicStallJudge } from './judge.ts';
-import { RelayLogger, computeSimpleDiffSummary } from './logger.ts';
+import { computeSimpleDiffSummary, type RelayLogger } from './logger.ts';
 
 function readArtifactFiles(rootDir: string, artifactPaths: string[]): Record<string, string> {
   const files: Record<string, string> = {};
@@ -144,6 +144,7 @@ export interface SchedulerStatus {
 export interface RelaySwarmSchedulerOptions {
   judge?: JudgeBackend;
   rng?: () => number;
+  evalFn?: typeof runIsolatedEval;
 }
 
 export class RelaySwarmScheduler {
@@ -152,6 +153,7 @@ export class RelaySwarmScheduler {
   private readonly logger: RelayLogger;
   private readonly judge: JudgeBackend;
   private readonly rng: () => number;
+  private readonly evalFn: typeof runIsolatedEval;
 
   private totalLegs = 0;
   private legCounter = 0;
@@ -161,6 +163,7 @@ export class RelaySwarmScheduler {
   private readonly maxPeerMessages = 50;
   private stopRequested = false;
   private stopReason: string | undefined;
+  private initialSeedId: string | null = null;
   private activeControllers = new Set<AbortController>();
 
   constructor(
@@ -175,7 +178,7 @@ export class RelaySwarmScheduler {
       artifactPaths: config.artifactPaths ? [...config.artifactPaths] : [...DEFAULT_CONFIG.artifactPaths],
       judge: {
         ...DEFAULT_CONFIG.judge,
-        ...(config.judge ?? {}),
+        ...config.judge,
       },
       allow_peer_chat: config.allow_peer_chat ?? false,
     };
@@ -185,6 +188,8 @@ export class RelaySwarmScheduler {
     this.logger = logger;
     this.judge = options?.judge ?? new HeuristicStallJudge();
     this.rng = options?.rng ?? Math.random;
+    this.evalFn = options?.evalFn ?? runIsolatedEval;
+    this.initialSeedId = this.store.getBest()?.id ?? null;
   }
 
   public getConfig(): RelaySwarmConfig {
@@ -202,7 +207,7 @@ export class RelaySwarmScheduler {
       artifactPaths: patch.artifactPaths ? [...patch.artifactPaths] : [...this.config.artifactPaths],
       judge: {
         ...this.config.judge,
-        ...(patch.judge ?? {}),
+        ...patch.judge,
       },
     };
     validateConfig(merged);
@@ -383,9 +388,19 @@ export class RelaySwarmScheduler {
 
     try {
       const bestBefore = this.store.getBest();
-      const sampledResult = this.store.sampleForNextLeg(this.config.backtrackProb, this.rng);
-      const sampled = sampledResult.snapshot ?? bestBefore;
-      const backtracked = sampledResult.backtracked;
+      if (this.initialSeedId === null && bestBefore !== null) {
+        this.initialSeedId = bestBefore.id;
+      }
+      let sampled: ArtifactSnapshot | null;
+      let backtracked: boolean;
+      if ((this.config.mode ?? 'relay') === 'fleet' && this.initialSeedId !== null) {
+        sampled = this.store.getById(this.initialSeedId) ?? bestBefore;
+        backtracked = false;
+      } else {
+        const sampledResult = this.store.sampleForNextLeg(this.config.backtrackProb, this.rng);
+        sampled = sampledResult.snapshot ?? bestBefore;
+        backtracked = sampledResult.backtracked;
+      }
 
       this.store.materializeCleanWorkspace(sampled, workspaceDir);
       const baselineFiles = readArtifactFiles(workspaceDir, this.config.artifactPaths);
@@ -491,6 +506,19 @@ export class RelaySwarmScheduler {
         for (const obs of outcome.observations) {
           recordedObservations.push(obs);
         }
+        if (this.config.judge.enabled && !wiped && !timedOut && !controller.signal.aborted) {
+          const decision = await this.judge.evaluate(
+            recordedObservations,
+            this.config.judge,
+            this.config.direction,
+          );
+          lastJudgeDecision = decision;
+          if (decision.shouldWipe && !controller.signal.aborted) {
+            wiped = true;
+            wipeReason = decision.reason || 'judge_wipe';
+            controller.abort(new Error(`judge_wipe: ${wipeReason}`));
+          }
+        }
       }
 
       const candidateFiles = readArtifactFiles(workspaceDir, this.config.artifactPaths);
@@ -506,11 +534,13 @@ export class RelaySwarmScheduler {
 
       if (!abortedOrWiped) {
         try {
-          evalResult = await runIsolatedEval({
+          evalResult = await this.evalFn({
             evalCommand: this.config.evalCommand,
             workspaceDir,
             artifactPaths: this.config.artifactPaths,
             timeoutMs: this.config.legTimeoutMs,
+            evalHarnessDir: this.config.evalHarnessDir,
+            isolateEnv: this.config.isolateEnv,
             signal: controller.signal,
           });
         } catch (err) {
@@ -532,7 +562,9 @@ export class RelaySwarmScheduler {
           !tampered &&
           Number.isFinite(evalResult.score);
 
+        const abortedAfterEval = this.stopRequested || controller.signal.aborted;
         const improved =
+          !abortedAfterEval &&
           evalValid &&
           (currentBest === null || isBetterScore(evalResult.score, currentBest.score, this.config.direction));
 
@@ -547,6 +579,9 @@ export class RelaySwarmScheduler {
               artifactPaths: this.config.artifactPaths,
               architectureTag: outcome.architectureTag,
             });
+            if (this.config.pruneKeepCount !== undefined) {
+              this.store.pruneOldSnapshots(this.config.pruneKeepCount);
+            }
 
             if (this.config.allow_peer_chat) {
               this.pushPeerMessage({
@@ -572,7 +607,7 @@ export class RelaySwarmScheduler {
       const costUsd = Number.isFinite(outcome.costUsd) && outcome.costUsd > 0 ? outcome.costUsd : 0;
       const status: LegLogEntry['status'] = timedOut
         ? 'timed_out'
-        : wiped || controller.signal.aborted
+        : wiped || this.stopRequested || controller.signal.aborted
           ? 'aborted'
           : tampered || !evalValid
             ? 'failed'

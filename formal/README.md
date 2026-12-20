@@ -61,16 +61,16 @@ In addition to the Lean 4 proofs above, `relay-swarm` uses a three-tool TypeScri
 
 | Tool | Role | Entry File | Command |
 |------|------|------------|---------|
-| **Quint** (`@informalsystems/quint`) | State-machine modeling & randomized invariant simulation | [`formal/quint/relay_swarm.qnt`](quint/relay_swarm.qnt) | `npm run verify:quint` |
+| **Quint** (`@informalsystems/quint`) | State-machine modeling & randomized invariant simulation (`--backend=typescript`) | [`formal/quint/relay_swarm.qnt`](quint/relay_swarm.qnt) | `bun run verify:quint` |
 | **z3-solver** (Z3 WASM) | SMT refutation proofs (Node.js worker threads, `unsat` = PROVEN) | [`scripts/verify-z3.ts`](../scripts/verify-z3.ts) | `npm run verify:z3` |
 | **LemmaScript** (`lemmascript`) | Contract-annotated TypeScript (`//@ requires`/`ensures`/`invariant`) mirror & config audit | [`formal/lemmascript/relay_contracts.ts`](lemmascript/relay_contracts.ts), [`lemmascript.json`](../lemmascript.json) | `npm run verify:lemmascript` |
 
 ### 1. Quint State-Machine Specification
 
-Models the `relay-swarm` lifecycle (`init`, `spawnLeg`, `commitPromoted`, `commitRejected`, `wipeLeg`, `pruneSnapshots`, `requestStop`, `step`) and checks `budgetBounded`, `parallelismBounded`, `legsBounded`, `bestMonotonic`, `bestAlwaysPromoted`, and `stoppedFreezesSpawns` via `allInvariants`:
+Models the `relay-swarm` lifecycle (`init`, `spawnLeg`, `commitPromoted`, `commitRejected`, `wipeLeg`, `pruneSnapshots`, `requestStop`, `step`) under both `"max"` and `"min"` directions using `@informalsystems/quint`'s TypeScript backend (`--backend=typescript`) and checks `allInvariants` (`budgetBounded`, `reservationMatchesActive`, `parallelismBounded`, `legsBounded`, `bestStepMonotonic`, `bestVsBaseline`, `bestAlwaysPromotedAndKept`, `bestScoreConsistent`, `lifecycleDisjoint`, `stopMonotonic`, `stoppedFreezesSpawns`, `stoppedFreezesPromotions`):
 
 ```bash
-bash ./scripts/verify-quint.sh
+bun run ./scripts/verify-quint.ts
 # Equivalent direct commands:
 ./node_modules/.bin/quint typecheck formal/quint/relay_swarm.qnt
 ./node_modules/.bin/quint run formal/quint/relay_swarm.qnt --backend=typescript --max-samples=200 --max-steps=25 --invariant=allInvariants

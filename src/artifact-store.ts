@@ -15,12 +15,26 @@ import { dirname, isAbsolute, join, normalize, relative, resolve } from 'node:pa
 import type { ArtifactSnapshot, OptimizationDirection } from './types.ts';
 import { isBetterScore } from './types.ts';
 
-const POOL_INDEX_FILENAME = 'pool.json';
-const POOL_BACKUP_FILENAME = 'pool.json.bak';
+export const STORE_DIRNAME = 'store';
+export const POOL_INDEX_FILENAME = 'pool.json';
+export const POOL_BACKUP_FILENAME = 'pool.json.bak';
 const SNAPSHOTS_DIRNAME = 'snapshots';
+
+export function getStoreDir(dataDir: string): string {
+  return join(resolve(dataDir), STORE_DIRNAME);
+}
+
+export function getStorePoolPath(dataDir: string): string {
+  return join(getStoreDir(dataDir), POOL_INDEX_FILENAME);
+}
+
+export function getStorePoolBackupPath(dataDir: string): string {
+  return join(getStoreDir(dataDir), POOL_BACKUP_FILENAME);
+}
 
 const FORBIDDEN_PATH_SEGMENTS = new Set([
   '.git',
+  '.agents',
   'node_modules',
   '__pycache__',
   '.pytest_cache',
@@ -33,6 +47,22 @@ const FORBIDDEN_PATH_SEGMENTS = new Set([
   '.claude',
   '.nanocode',
 ]);
+
+const SUSPICIOUS_TUNING_FILE_RE = /(?:\.tsv$|(?:^|[-_./])(?:sweep|tune|tuning)(?:$|[-_./]))/i;
+
+/**
+ * Non-destructively identifies potential sweep/tuning debris paths (e.g. *.tsv, *sweep*, *tune*).
+ */
+export function detectSuspiciousTuningFiles(files: readonly string[]): string[] {
+  const matched: string[] = [];
+  for (const raw of files) {
+    const normalized = raw.replaceAll('\\', '/');
+    if (SUSPICIOUS_TUNING_FILE_RE.test(normalized)) {
+      matched.push(normalized);
+    }
+  }
+  return matched.toSorted((a, b) => a.localeCompare(b));
+}
 
 interface PoolIndex {
   direction: OptimizationDirection;
@@ -85,6 +115,10 @@ function makeTreeReadOnly(rootDir: string): void {
   }
 }
 
+function normalizeZero(n: number): number {
+  return Object.is(n, -0) ? 0 : n;
+}
+
 function parsePoolIndex(raw: string): PoolIndex | null {
   let parsed: unknown;
   try {
@@ -98,6 +132,20 @@ function parsePoolIndex(raw: string): PoolIndex | null {
     !Array.isArray((parsed as { history?: unknown }).history)
   ) {
     return null;
+  }
+  const history = (parsed as { history: unknown[] }).history;
+  for (const item of history) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      return null;
+    }
+    const entry = item as { id?: unknown; score?: unknown };
+    if (typeof entry.id !== 'string' || entry.id.trim().length === 0) {
+      return null;
+    }
+    if (typeof entry.score !== 'number' || !Number.isFinite(entry.score)) {
+      return null;
+    }
+    entry.score = normalizeZero(entry.score);
   }
   return parsed as PoolIndex;
 }
@@ -272,9 +320,15 @@ export class ArtifactStore {
       }
     }
 
-    const orderedPaths = [...resolvedFiles].sort();
+    const orderedPaths = [...resolvedFiles].toSorted();
     if (orderedPaths.length === 0) {
       throw new Error('No files matched artifactPaths to publish');
+    }
+    const suspicious = detectSuspiciousTuningFiles(orderedPaths);
+    if (suspicious.length > 0) {
+      process.stderr.write(
+        `[ArtifactStore] Warning: suspicious tuning/sweep files detected in publish: ${suspicious.join(', ')}\n`,
+      );
     }
 
     const id = `art-${Date.now()}-${randomBytes(4).toString('hex')}`;
@@ -297,7 +351,7 @@ export class ArtifactStore {
       legId: params.legId,
       workerId: params.workerId,
       parentArtifactId: params.parentArtifactId,
-      score: params.score,
+      score: normalizeZero(params.score),
       createdAt: new Date().toISOString(),
       artifactPaths: orderedPaths,
       fileHashes,
@@ -309,13 +363,20 @@ export class ArtifactStore {
 
     // Reload disk state before mutating history so concurrent ArtifactStore instances
     // sharing storeDir do not overwrite each other's published snapshots.
+    // Only merge prior in-memory entries whose snapshotDir still exists on disk so
+    // snapshots deleted by a concurrent pruneOldSnapshots() are never resurrected.
     const priorInMemory = [...this.history];
     if (existsSync(this.poolPath) || existsSync(this.poolBackupPath)) {
       this.reload();
     }
     const seenIds = new Set(this.history.map((s) => s.id));
     for (const existing of priorInMemory) {
-      if (!seenIds.has(existing.id)) {
+      if (
+        !seenIds.has(existing.id) &&
+        typeof existing.snapshotDir === 'string' &&
+        existing.snapshotDir.length > 0 &&
+        existsSync(existing.snapshotDir)
+      ) {
         this.history.push(existing);
         seenIds.add(existing.id);
       }
@@ -331,6 +392,14 @@ export class ArtifactStore {
   getBest(): ArtifactSnapshot | null {
     if (!this.bestArtifactId) return null;
     return this.history.find((s) => s.id === this.bestArtifactId) ?? null;
+  }
+
+  getById(id: string): ArtifactSnapshot | null {
+    return this.history.find((s) => s.id === id) ?? null;
+  }
+
+  getHistoryCount(): number {
+    return this.history.length;
   }
 
   getTopK(k?: number): ArtifactSnapshot[] {
@@ -400,6 +469,13 @@ export class ArtifactStore {
     if (!this.verifyIntegrity(snapshot)) {
       throw new Error(
         `Artifact integrity check failed before materialization: ${snapshot.id}`,
+      );
+    }
+
+    const suspicious = detectSuspiciousTuningFiles(snapshot.artifactPaths);
+    if (suspicious.length > 0) {
+      process.stderr.write(
+        `[ArtifactStore] Warning: suspicious tuning/sweep files in materialized snapshot ${snapshot.id}: ${suspicious.join(', ')}\n`,
       );
     }
 
@@ -479,6 +555,12 @@ export class ArtifactStore {
       return 0;
     }
 
+    // Persist the pruned index BEFORE deleting snapshot directories so concurrent
+    // reload()/publish() calls never observe dangling references.
+    this.history = kept;
+    this.recomputeIndex();
+    this.persistIndex();
+
     for (const snap of toPrune) {
       const targetDir = resolve(snap.snapshotDir || join(this.snapshotsDir, snap.id));
       const relCheck = relative(this.snapshotsDir, targetDir);
@@ -495,9 +577,6 @@ export class ArtifactStore {
       }
     }
 
-    this.history = kept;
-    this.recomputeIndex();
-    this.persistIndex();
     return toPrune.length;
   }
 

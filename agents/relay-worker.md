@@ -8,6 +8,13 @@ model: inherit
 mainAgent: false
 subagent: true
 commandExecutionPolicy: sandbox
+tools:
+  - read_file
+  - edit_file
+  - write_file
+  - run_command
+  - manage_task
+  - send_message
 inheritMcp: false
 inheritCustomizations: false
 ---

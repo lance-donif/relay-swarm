@@ -9,23 +9,20 @@ import {
   startDashboardServer,
   writeDashboardHtmlFile,
 } from '../src/dashboard-server.ts';
-import { createDemoSnapshot } from '../src/dashboard-types.ts';
+import { buildSnapshotFromState } from '../src/dashboard-types.ts';
 
 interface CliArgs {
   dataDir?: string;
   port?: number;
   out?: string;
-  demo: boolean;
 }
 
 function parseArgs(argv: readonly string[]): CliArgs {
-  const args: CliArgs = { demo: false };
+  const args: CliArgs = {};
 
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
-    if (token === '--demo') {
-      args.demo = true;
-    } else if (token === '--data-dir') {
+    if (token === '--data-dir') {
       const val = argv[i + 1];
       if (!val) throw new Error('Missing value for --data-dir');
       args.dataDir = val;
@@ -55,10 +52,8 @@ async function main(): Promise<void> {
 
   if (args.out) {
     const snapshot = args.dataDir
-      ? readSnapshotFromDataDir(args.dataDir, {
-          useDemoIfEmpty: args.demo,
-        })
-      : createDemoSnapshot();
+      ? readSnapshotFromDataDir(args.dataDir)
+      : buildSnapshotFromState({ pool: null, logs: [], metrics: null });
     const writtenPath = writeDashboardHtmlFile(args.out, snapshot);
     process.stdout.write(`${writtenPath}\n`);
     return;
@@ -67,7 +62,6 @@ async function main(): Promise<void> {
   const handle = await startDashboardServer({
     dataDir: args.dataDir,
     port: args.port,
-    useDemoIfEmpty: args.demo || !args.dataDir,
   });
 
   process.stdout.write(`${handle.url}\n`);

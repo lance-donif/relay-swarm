@@ -32,6 +32,7 @@ import {
   type WorkerContext,
 } from '../src/index.ts';
 import { parseScore, runIsolatedEval } from '../src/evaluator.ts';
+import { RelayMcpServerState, resolveDataDir } from '../src/mcp-server.ts';
 import {
   assertProperty,
   createMulberry32,
@@ -1333,7 +1334,7 @@ describe('Pillar 6: End-to-End MCP Stdio Smoke Test', () => {
       );
       expect(typeof panelPayload.panelPath).toBe('string');
       expect(fs.existsSync(panelPayload.panelPath as string)).toBe(true);
-      expect(panelPayload.isDemo).toBe(false);
+      expect('isDemo' in panelPayload).toBe(false);
       expect(panelPayload.totalLegs).toBe(1);
       expect(panelPayload.promotedLegs).toBe(1);
       const panelHtml = fs.readFileSync(panelPayload.panelPath as string, 'utf8');
@@ -2219,5 +2220,83 @@ describe('Rounds 1–8 Capabilities', () => {
     });
     expect(malformed.output).toEqual({});
     expect(malformed.stderr).toContain('[relay-swarm-hook]');
+  });
+
+  test('AGY regressions: toolCall denies store/snapshots & store/pool.json, Stop USER_CANCELED allows, store/pool.json legacy fallback, and handleInit rejects unexpanded placeholders', async () => {
+    const runRaw = (
+      args: string[],
+      payload: Record<string, unknown>,
+      env: Record<string, string | undefined>,
+    ) => {
+      const childEnv: Record<string, string> = {};
+      for (const [k, v] of Object.entries(process.env)) {
+        if (v !== undefined) childEnv[k] = v;
+      }
+      for (const [k, v] of Object.entries(env)) {
+        if (v === undefined) delete childEnv[k];
+        else childEnv[k] = v;
+      }
+      const res = Bun.spawnSync([process.execPath, RELAY_HOOK_MJS, ...args], {
+        stdin: Buffer.from(JSON.stringify(payload), 'utf8'),
+        stdout: 'pipe',
+        stderr: 'pipe',
+        env: childEnv,
+      });
+      expect(res.exitCode).toBe(0);
+      return JSON.parse(new TextDecoder().decode(res.stdout).trim()) as Record<string, unknown>;
+    };
+
+    const dataDir = createTempDir('rs-agy-reg-');
+    const storeDir = path.join(dataDir, 'store');
+    const snapDir = path.join(storeDir, 'snapshots', 'art-1');
+    fs.mkdirSync(snapDir, { recursive: true });
+    const snapFile = path.join(snapDir, 'main.ts');
+    const poolFile = path.join(storeDir, 'pool.json');
+    fs.writeFileSync(snapFile, 'export const v = 1;\n', 'utf8');
+    fs.writeFileSync(poolFile, JSON.stringify({ activeLegs: [{ legId: 'l1', status: 'running' }] }), 'utf8');
+
+    const hookEnv = { RELAY_SWARM_DATA_DIR: dataDir, PLUGIN_DATA: undefined };
+
+    // 1. AGY native toolCall { id, name, args } denies writes to store/snapshots and store/pool.json
+    const denySnap = runRaw(
+      ['--event', 'pre-tool-use'],
+      { toolCall: { id: 'tc-1', name: 'write_file', args: { Path: snapFile, Content: 'bad' } } },
+      hookEnv,
+    );
+    expect(denySnap.decision).toBe('deny');
+    expect(Object.keys(denySnap).sort()).toEqual(['decision', 'reason']);
+
+    const denyPool = runRaw(
+      ['--event', 'pre-tool-use'],
+      { toolCall: { id: 'tc-2', name: 'edit_file', args: { Path: poolFile, Target: 'a', Replacement: 'b' } } },
+      hookEnv,
+    );
+    expect(denyPool.decision).toBe('deny');
+
+    // 2. Stop fallback detects active leg in canonical <dataDir>/store/pool.json
+    const stopFromStorePool = runRaw(['--event', 'stop'], { cwd: dataDir }, hookEnv);
+    expect(stopFromStorePool.decision).toBe('continue');
+
+    // 3. Stop with terminationReason USER_CANCELED allows ({})
+    const stopUserCanceled = runRaw(
+      ['--event', 'stop'],
+      { cwd: dataDir, terminationReason: 'USER_CANCELED' },
+      hookEnv,
+    );
+    expect(stopUserCanceled).toEqual({});
+
+    // 4. handleInit rejects literal ${PLUGIN_DATA} and %PLUGIN_DATA%; resolveDataDir skips them
+    const fakeHome = createTempDir('rs-agy-home-');
+    const mcpDataDir = createTempDir('rs-agy-mcp-');
+    expect(resolveDataDir({ RELAY_SWARM_DATA_DIR: '${PLUGIN_DATA}', PLUGIN_DATA: '%PLUGIN_DATA%' }, fakeHome)).toBe(
+      path.resolve(fakeHome, '.relay-swarm'),
+    );
+    const server = new RelayMcpServerState(mcpDataDir);
+    try {
+      await expect(server.handleInit({ dataDir: '${PLUGIN_DATA}' })).rejects.toThrow(/unexpanded/i);
+      await expect(server.handleInit({ dataDir: '%PLUGIN_DATA%' })).rejects.toThrow(/unexpanded/i);
+    } finally {
+      server.dispose();
+    }
   });
 });

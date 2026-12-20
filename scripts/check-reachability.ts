@@ -25,13 +25,16 @@ export type EntrypointKind =
   | 'agy-manifest'
   | 'agy-mcp'
   | 'agy-hook'
+  | 'agy-sidecar'
   | 'codex-manifest'
   | 'codex-mcp'
   | 'codex-hook'
   | 'gemini-manifest'
   | 'public-export'
   | 'cli'
-  | 'verify-script';
+  | 'build-script'
+  | 'verify-script'
+  | 'test';
 
 export interface Entrypoint {
   file: string;
@@ -79,6 +82,8 @@ export interface ReachabilityReport {
   summary: {
     entrypointCount: number;
     reachableCount: number;
+    runtimeReachableCount: number;
+    buildOrTestOnlyCount: number;
     edgeCount: number;
     brokenEdgeCount: number;
     cycleCount: number;
@@ -86,6 +91,8 @@ export interface ReachabilityReport {
     scripts: AreaSummary;
     tests: AreaSummary;
   };
+  runtimeReachable: string[];
+  buildOrTestOnly: string[];
   reachable: Record<string, ReachableNode>;
   edges: GraphEdge[];
   brokenEdges: BrokenEdge[];
@@ -443,6 +450,11 @@ function extractPathsFromCommandString(command: string): string[] {
     const token = match[1];
     if (token) candidates.push(token);
   }
+  const bareDirRe = /(?:^|\s)((?:scripts|src|sidecars|rules)[/\\][^\s"']+)/g;
+  for (const match of command.matchAll(bareDirRe)) {
+    const token = match[1];
+    if (token) candidates.push(token);
+  }
   return candidates;
 }
 
@@ -481,12 +493,23 @@ function extractManifestEdges(
   const rawStrings: string[] = [];
   collectJsonStringValues(parsed, rawStrings);
 
+  const fromDir = path.dirname(path.join(repoRoot, fromFile));
+  const isSidecarManifest = path.posix.basename(fromFile) === 'sidecar.json';
   const checkCandidate = (rawValue: string, specifier: string): void => {
     const normalized = normalizeManifestPathCandidate(rawValue);
     if (!normalized) return;
 
-    const absTarget = path.resolve(repoRoot, normalized);
-    if (!isInsideRepo(repoRoot, absTarget)) return;
+    const candidates = isSidecarManifest
+      ? [path.resolve(fromDir, normalized), path.resolve(repoRoot, normalized)]
+      : [path.resolve(repoRoot, normalized)];
+    let absTarget: string | null = null;
+    for (const candidate of candidates) {
+      if (isInsideRepo(repoRoot, candidate) && (isFile(candidate) || isDirectory(candidate))) {
+        absTarget = candidate;
+        break;
+      }
+    }
+    if (!absTarget) return;
 
     if (isFile(absTarget)) {
       const targetRel = relPosix(repoRoot, absTarget);
@@ -511,16 +534,21 @@ function extractManifestEdges(
 
   for (const raw of rawStrings) {
     checkCandidate(raw, raw);
-    if (raw.includes('${PLUGIN_ROOT}') || raw.includes('%PLUGIN_ROOT%') || raw.includes('./')) {
+    if (
+      raw.includes('${PLUGIN_ROOT}') ||
+      raw.includes('%PLUGIN_ROOT%') ||
+      raw.includes('./') ||
+      /(?:^|\s)(?:scripts|src|sidecars|rules)[/\\]/.test(raw)
+    ) {
       for (const token of extractPathsFromCommandString(raw)) {
         checkCandidate(token, token);
       }
     }
   }
 
-  // agy plugin.json convention: automatically mounts mcp_config.json, skills/, agents/, rules/
+  // agy plugin.json convention: automatically mounts mcp_config.json, hooks.json, skills/, agents/, rules/, sidecars/
   if (fromFile === 'plugin.json') {
-    const conventionItems = ['mcp_config.json', 'skills', 'agents', 'rules'];
+    const conventionItems = ['mcp_config.json', 'hooks.json', 'skills', 'agents', 'rules', 'sidecars'];
     for (const item of conventionItems) {
       const absItem = path.join(repoRoot, item);
       if (isFile(absItem)) {
@@ -548,13 +576,13 @@ function discoverEntrypoints(repoRoot: string): Entrypoint[] {
   const candidates: Entrypoint[] = [
     { file: 'plugin.json', kind: 'agy-manifest', reason: 'Agy plugin manifest' },
     { file: 'mcp_config.json', kind: 'agy-mcp', reason: 'Agy MCP server config' },
+    { file: 'hooks.json', kind: 'agy-hook', reason: 'Agy root lifecycle hooks config' },
     { file: 'gemini-extension.json', kind: 'gemini-manifest', reason: 'Gemini CLI extension manifest' },
     { file: '.codex-plugin/plugin.json', kind: 'codex-manifest', reason: 'Codex plugin manifest (read-only trace)' },
     { file: '.mcp.json', kind: 'codex-mcp', reason: 'Codex MCP server config (read-only trace)' },
     { file: 'hooks/hooks.json', kind: 'codex-hook', reason: 'Codex lifecycle hooks config (read-only trace)' },
     { file: 'src/index.ts', kind: 'public-export', reason: 'Public library entrypoint' },
     { file: 'scripts/open-panel.ts', kind: 'cli', reason: 'CLI panel server/exporter' },
-    { file: 'scripts/relay-hook.sh', kind: 'agy-hook', reason: 'Agy lifecycle hook entrypoint' },
   ];
 
   const entrypoints: Entrypoint[] = [];
@@ -567,7 +595,35 @@ function discoverEntrypoints(repoRoot: string): Entrypoint[] {
     }
   }
 
-  // Parse package.json verify:* scripts referencing local ./scripts/... files
+  // Conditionally discover AGY sidecar manifests under sidecars/*/sidecar.json
+  for (const sidecarManifest of collectFilesRecursive(
+    repoRoot,
+    'sidecars',
+    (rel) => path.posix.basename(rel) === 'sidecar.json',
+  )) {
+    if (!seenFiles.has(sidecarManifest)) {
+      seenFiles.add(sidecarManifest);
+      entrypoints.push({
+        file: sidecarManifest,
+        kind: 'agy-sidecar',
+        reason: 'Agy sidecar manifest',
+      });
+    }
+  }
+
+  // Discover test entrypoints (kept separate from runtime reachability)
+  for (const testFile of collectFilesRecursive(repoRoot, 'tests', (rel) => rel.endsWith('.test.ts'))) {
+    if (!seenFiles.has(testFile)) {
+      seenFiles.add(testFile);
+      entrypoints.push({
+        file: testFile,
+        kind: 'test',
+        reason: 'Bun test entrypoint',
+      });
+    }
+  }
+
+  // Parse package.json scripts referencing local scripts/... or src/... files
   const pkgPath = path.join(repoRoot, 'package.json');
   if (isFile(pkgPath)) {
     try {
@@ -579,16 +635,27 @@ function discoverEntrypoints(repoRoot: string): Entrypoint[] {
             a.localeCompare(b),
           );
           for (const [name, cmd] of scriptEntries) {
-            if (!name.startsWith('verify:') || typeof cmd !== 'string') continue;
-            const localScriptRe = /(?:\.\/)?(scripts\/[^\s"'`;|&)]+)/g;
-            for (const match of cmd.matchAll(localScriptRe)) {
+            if (typeof cmd !== 'string') continue;
+            const kind: EntrypointKind | null =
+              name === 'mcp'
+                ? 'cli'
+                : name === 'test'
+                  ? 'test'
+                  : name === 'build:agy' || name.startsWith('build:')
+                    ? 'build-script'
+                    : name.startsWith('verify:')
+                      ? 'verify-script'
+                      : null;
+            if (!kind) continue;
+            const localPathRe = /(?:\.\/)?((?:scripts|src)\/[^\s"'`;|&)]+)/g;
+            for (const match of cmd.matchAll(localPathRe)) {
               const rel = match[1];
               if (!rel) continue;
               if (isFile(path.join(repoRoot, rel)) && !seenFiles.has(rel)) {
                 seenFiles.add(rel);
                 entrypoints.push({
                   file: rel,
-                  kind: 'verify-script',
+                  kind,
                   reason: `package.json script "${name}"`,
                 });
               }
@@ -788,12 +855,40 @@ export function buildReachabilityReport(repoRoot: string): ReachabilityReport {
 
   const cycles = findCycles(sortedReachableFiles, adjacency);
 
+  const runtimeVisited = new Set<string>();
+  const runtimeQueue: string[] = [];
+  for (const ep of entrypoints) {
+    if (ep.kind === 'verify-script' || ep.kind === 'build-script' || ep.kind === 'test') {
+      continue;
+    }
+    if (!runtimeVisited.has(ep.file)) {
+      runtimeVisited.add(ep.file);
+      runtimeQueue.push(ep.file);
+    }
+  }
+  let rtHead = 0;
+  while (rtHead < runtimeQueue.length) {
+    const current = runtimeQueue[rtHead];
+    rtHead += 1;
+    if (!current) continue;
+    for (const next of adjacency.get(current) ?? []) {
+      if (!runtimeVisited.has(next)) {
+        runtimeVisited.add(next);
+        runtimeQueue.push(next);
+      }
+    }
+  }
+  const runtimeReachable = [...runtimeVisited].sort();
+  const buildOrTestOnly = sortedReachableFiles.filter((f) => !runtimeVisited.has(f));
+
   return {
     schemaVersion: 1,
     entrypoints,
     summary: {
       entrypointCount: entrypoints.length,
       reachableCount: sortedReachableFiles.length,
+      runtimeReachableCount: runtimeReachable.length,
+      buildOrTestOnlyCount: buildOrTestOnly.length,
       edgeCount: allEdges.length,
       brokenEdgeCount: allBrokenEdges.length,
       cycleCount: cycles.length,
@@ -801,6 +896,8 @@ export function buildReachabilityReport(repoRoot: string): ReachabilityReport {
       scripts: scriptsSummary,
       tests: testsSummary,
     },
+    runtimeReachable,
+    buildOrTestOnly,
     reachable,
     edges: allEdges,
     brokenEdges: allBrokenEdges,
@@ -904,6 +1001,7 @@ function main(): void {
       [
         `Relay Swarm Reachability Graph (BFS from ${summary.entrypointCount} real entrypoints)`,
         `  Reachable files:   ${summary.reachableCount} (${summary.edgeCount} edges)`,
+        `  Runtime reachable: ${summary.runtimeReachableCount} (build/test-only: ${summary.buildOrTestOnlyCount})`,
         `  src/*.ts:          ${summary.src.reachable}/${summary.src.total} reachable, ${summary.src.unreachable.length} unreachable`,
         `  scripts/:          ${summary.scripts.reachable}/${summary.scripts.total} reachable, ${summary.scripts.unreachable.length} unreachable`,
         `  tests/:            ${summary.tests.reachable}/${summary.tests.total} reachable (info only)`,

@@ -1,5 +1,4 @@
 {
-  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "relay-swarm",
   "displayName": "Relay Swarm",
   "version": "0.1.0",
@@ -9,14 +8,5 @@
     "/relay-swarm <task> — run an isolated clean-artifact relay optimization swarm",
     "/relay-swarm board — inspect active relay legs, best score, and judge verdicts",
     "/relay-swarm panel — generate the visual Swarm/Hive dashboard with pixel bees"
-  ],
-  "license": "MIT",
-  "keywords": [
-    "swarm",
-    "relay",
-    "optimization",
-    "paradigm",
-    "nanoclimb",
-    "multi-agent"
   ]
 }

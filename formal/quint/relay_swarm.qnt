@@ -1,189 +1,356 @@
 // -*- mode: Bluespec; -*-
 // Quint state-machine specification for relay-swarm lifecycle & safety invariants.
-// Run:
+// Runs against @informalsystems/quint TypeScript backend:
+//   bun run ./scripts/verify-quint.ts
 //   quint typecheck formal/quint/relay_swarm.qnt
-//   quint run formal/quint/relay_swarm.qnt --backend=typescript --max-samples=200 --max-steps=25 \
-//     --invariant=budgetBounded --invariant=parallelismBounded --invariant=legsBounded \
-//     --invariant=bestMonotonic --invariant=bestAlwaysPromoted --invariant=stoppedFreezesSpawns
+//   quint run formal/quint/relay_swarm.qnt --backend=typescript --max-samples=200 --max-steps=25 --invariant=allInvariants
 
 module relay_swarm {
-  // Constants modeling a bounded optimization run (max-mode baseline).
+  // Constants modeling a bounded optimization run across both "max" and "min" directions.
   pure val MAX_LEGS_CAP = 12
   pure val MAX_PARALLEL_CAP = 3
   pure val BUDGET_CAP = 100
   pure val LEG_COST = 10
   pure val BASELINE_SCORE = 0
 
-  // State variables
+  pure def isBetter(cand: int, cur: int, dir: str): bool =
+    if (dir == "min") cand < cur else cand > cur
+
+  pure def notWorse(nextVal: int, prevVal: int, dir: str): bool =
+    if (dir == "min") nextVal <= prevVal else nextVal >= prevVal
+
+  // Core lifecycle state variables
   var legCount: int
-  var maxLegs: int
-  var activeLegs: int
-  var maxParallel: int
-  var spentBudget: int
-  var budgetCap: int
-  var bestScore: int
-  var baselineScore: int
-  var bestId: int
+  var activeLegIds: Set[int]
   var promotedIds: Set[int]
+  var rejectedIds: Set[int]
+  var wipedIds: Set[int]
   var keptIds: Set[int]
-  var stopped: bool
+  var legScores: int -> int
+
+  var spentBudget: int
+  var reservedBudget: int
+  var budgetCap: int
+  var maxLegs: int
+  var maxParallel: int
+
   var direction: str
+  var baselineScore: int
+  var bestScore: int
+  var bestId: int
+  var stopped: bool
 
-  // Initial state: baseline snapshot 0 is already promoted and kept.
-  action init: bool = all {
-    legCount' = 0,
-    maxLegs' = MAX_LEGS_CAP,
-    activeLegs' = 0,
-    maxParallel' = MAX_PARALLEL_CAP,
-    spentBudget' = 0,
-    budgetCap' = BUDGET_CAP,
-    bestScore' = BASELINE_SCORE,
-    baselineScore' = BASELINE_SCORE,
-    bestId' = 0,
-    promotedIds' = Set(0),
-    keptIds' = Set(0),
-    stopped' = false,
-    direction' = "max",
+  // Ghost snapshot of the prior state (for single-step monotonicity & stop-freeze checks)
+  var wasStopped: bool
+  var prevLegCount: int
+  var prevSpentBudget: int
+  var prevReservedBudget: int
+  var prevBestScore: int
+  var prevBestId: int
+  var prevPromotedIds: Set[int]
+
+  // Initial state: baseline snapshot 0 is already promoted and kept; direction is nondeterministic ("max" or "min").
+  action init: bool = {
+    nondet d = Set("max", "min").oneOf()
+    all {
+      legCount' = 0,
+      activeLegIds' = Set(),
+      promotedIds' = Set(0),
+      rejectedIds' = Set(),
+      wipedIds' = Set(),
+      keptIds' = Set(0),
+      legScores' = Map(0 -> BASELINE_SCORE),
+      spentBudget' = 0,
+      reservedBudget' = 0,
+      budgetCap' = BUDGET_CAP,
+      maxLegs' = MAX_LEGS_CAP,
+      maxParallel' = MAX_PARALLEL_CAP,
+      direction' = d,
+      baselineScore' = BASELINE_SCORE,
+      bestScore' = BASELINE_SCORE,
+      bestId' = 0,
+      stopped' = false,
+      wasStopped' = false,
+      prevLegCount' = 0,
+      prevSpentBudget' = 0,
+      prevReservedBudget' = 0,
+      prevBestScore' = BASELINE_SCORE,
+      prevBestId' = 0,
+      prevPromotedIds' = Set(0),
+    }
   }
 
-  // Spawn a new optimization leg if not stopped and within guardrails.
-  action spawnLeg: bool = all {
+  // Spawn a new optimization leg with a unique monotonic ID and reserve its budget.
+  action spawnLeg: bool = {
+    val nextId = legCount + 1
+    all {
+      not(stopped),
+      legCount < maxLegs,
+      activeLegIds.size() < maxParallel,
+      spentBudget + reservedBudget + LEG_COST <= budgetCap,
+      legCount' = nextId,
+      activeLegIds' = activeLegIds.union(Set(nextId)),
+      promotedIds' = promotedIds,
+      rejectedIds' = rejectedIds,
+      wipedIds' = wipedIds,
+      keptIds' = keptIds,
+      legScores' = legScores,
+      spentBudget' = spentBudget,
+      reservedBudget' = reservedBudget + LEG_COST,
+      budgetCap' = budgetCap,
+      maxLegs' = maxLegs,
+      maxParallel' = maxParallel,
+      direction' = direction,
+      baselineScore' = baselineScore,
+      bestScore' = bestScore,
+      bestId' = bestId,
+      stopped' = stopped,
+      wasStopped' = stopped,
+      prevLegCount' = legCount,
+      prevSpentBudget' = spentBudget,
+      prevReservedBudget' = reservedBudget,
+      prevBestScore' = bestScore,
+      prevBestId' = bestId,
+      prevPromotedIds' = promotedIds,
+    }
+  }
+
+  // Commit a strictly improving, untampered, successful candidate leg (out-of-order concurrent commits).
+  action commitPromoted(legId: int, newScore: int, actualCost: int, tampered: bool, exitOk: bool): bool = all {
     not(stopped),
-    legCount < maxLegs,
-    activeLegs < maxParallel,
-    spentBudget + LEG_COST <= budgetCap,
-    legCount' = legCount + 1,
-    activeLegs' = activeLegs + 1,
-    spentBudget' = spentBudget + LEG_COST,
+    activeLegIds.contains(legId),
+    exitOk,
+    not(tampered),
+    actualCost >= 0,
+    actualCost <= LEG_COST,
+    isBetter(newScore, bestScore, direction),
+    legCount' = legCount,
+    activeLegIds' = activeLegIds.exclude(Set(legId)),
+    promotedIds' = promotedIds.union(Set(legId)),
+    rejectedIds' = rejectedIds,
+    wipedIds' = wipedIds,
+    keptIds' = keptIds.union(Set(legId)),
+    legScores' = legScores.put(legId, newScore),
+    spentBudget' = spentBudget + actualCost,
+    reservedBudget' = reservedBudget - LEG_COST,
+    budgetCap' = budgetCap,
     maxLegs' = maxLegs,
     maxParallel' = maxParallel,
-    budgetCap' = budgetCap,
-    bestScore' = bestScore,
-    baselineScore' = baselineScore,
-    bestId' = bestId,
-    promotedIds' = promotedIds,
-    keptIds' = keptIds,
-    stopped' = stopped,
     direction' = direction,
-  }
-
-  // Commit a strictly improving candidate leg (max-mode).
-  action commitPromoted(newScore: int): bool = all {
-    not(stopped),
-    activeLegs > 0,
-    newScore > bestScore,
-    activeLegs' = activeLegs - 1,
+    baselineScore' = baselineScore,
     bestScore' = newScore,
-    bestId' = legCount,
-    promotedIds' = promotedIds.union(Set(legCount)),
-    keptIds' = keptIds.union(Set(legCount)),
-    legCount' = legCount,
-    maxLegs' = maxLegs,
-    maxParallel' = maxParallel,
-    spentBudget' = spentBudget,
-    budgetCap' = budgetCap,
-    baselineScore' = baselineScore,
+    bestId' = legId,
     stopped' = stopped,
-    direction' = direction,
+    wasStopped' = stopped,
+    prevLegCount' = legCount,
+    prevSpentBudget' = spentBudget,
+    prevReservedBudget' = reservedBudget,
+    prevBestScore' = bestScore,
+    prevBestId' = bestId,
+    prevPromotedIds' = promotedIds,
   }
 
-  // Reject a non-improving or invalid candidate leg; bestScore stays unchanged.
-  action commitRejected: bool = all {
-    activeLegs > 0,
-    activeLegs' = activeLegs - 1,
+  // Reject a non-improving, invalid, tampered, or post-stop candidate leg; release reservation and settle actual cost.
+  action commitRejected(legId: int, newScore: int, actualCost: int, tampered: bool, exitOk: bool): bool = all {
+    activeLegIds.contains(legId),
+    actualCost >= 0,
+    actualCost <= LEG_COST,
+    stopped or not(exitOk) or tampered or not(isBetter(newScore, bestScore, direction)),
     legCount' = legCount,
+    activeLegIds' = activeLegIds.exclude(Set(legId)),
+    promotedIds' = promotedIds,
+    rejectedIds' = rejectedIds.union(Set(legId)),
+    wipedIds' = wipedIds,
+    keptIds' = keptIds,
+    legScores' = legScores,
+    spentBudget' = spentBudget + actualCost,
+    reservedBudget' = reservedBudget - LEG_COST,
+    budgetCap' = budgetCap,
     maxLegs' = maxLegs,
     maxParallel' = maxParallel,
-    spentBudget' = spentBudget,
-    budgetCap' = budgetCap,
-    bestScore' = bestScore,
-    baselineScore' = baselineScore,
-    bestId' = bestId,
-    promotedIds' = promotedIds,
-    keptIds' = keptIds,
-    stopped' = stopped,
     direction' = direction,
+    baselineScore' = baselineScore,
+    bestScore' = bestScore,
+    bestId' = bestId,
+    stopped' = stopped,
+    wasStopped' = stopped,
+    prevLegCount' = legCount,
+    prevSpentBudget' = spentBudget,
+    prevReservedBudget' = reservedBudget,
+    prevBestScore' = bestScore,
+    prevBestId' = bestId,
+    prevPromotedIds' = promotedIds,
   }
 
-  // Wipe an active leg workspace without modifying promoted global best.
-  action wipeLeg: bool = all {
-    activeLegs > 0,
-    activeLegs' = activeLegs - 1,
+  // Wipe an active leg workspace without modifying promoted global best; release reservation and settle actual cost.
+  action wipeLeg(legId: int, actualCost: int): bool = all {
+    activeLegIds.contains(legId),
+    actualCost >= 0,
+    actualCost <= LEG_COST,
     legCount' = legCount,
+    activeLegIds' = activeLegIds.exclude(Set(legId)),
+    promotedIds' = promotedIds,
+    rejectedIds' = rejectedIds,
+    wipedIds' = wipedIds.union(Set(legId)),
+    keptIds' = keptIds,
+    legScores' = legScores,
+    spentBudget' = spentBudget + actualCost,
+    reservedBudget' = reservedBudget - LEG_COST,
+    budgetCap' = budgetCap,
     maxLegs' = maxLegs,
     maxParallel' = maxParallel,
-    spentBudget' = spentBudget,
-    budgetCap' = budgetCap,
-    bestScore' = bestScore,
-    baselineScore' = baselineScore,
-    bestId' = bestId,
-    promotedIds' = promotedIds,
-    keptIds' = keptIds,
-    stopped' = stopped,
     direction' = direction,
+    baselineScore' = baselineScore,
+    bestScore' = bestScore,
+    bestId' = bestId,
+    stopped' = stopped,
+    wasStopped' = stopped,
+    prevLegCount' = legCount,
+    prevSpentBudget' = spentBudget,
+    prevReservedBudget' = reservedBudget,
+    prevBestScore' = bestScore,
+    prevBestId' = bestId,
+    prevPromotedIds' = promotedIds,
   }
 
   // Prune snapshots down to promoted IDs, always preserving bestId.
   action pruneSnapshots: bool = all {
-    keptIds' = promotedIds.union(Set(bestId)),
     legCount' = legCount,
-    maxLegs' = maxLegs,
-    activeLegs' = activeLegs,
-    maxParallel' = maxParallel,
-    spentBudget' = spentBudget,
-    budgetCap' = budgetCap,
-    bestScore' = bestScore,
-    baselineScore' = baselineScore,
-    bestId' = bestId,
+    activeLegIds' = activeLegIds,
     promotedIds' = promotedIds,
-    stopped' = stopped,
+    rejectedIds' = rejectedIds,
+    wipedIds' = wipedIds,
+    keptIds' = promotedIds.union(Set(bestId)),
+    legScores' = legScores,
+    spentBudget' = spentBudget,
+    reservedBudget' = reservedBudget,
+    budgetCap' = budgetCap,
+    maxLegs' = maxLegs,
+    maxParallel' = maxParallel,
     direction' = direction,
+    baselineScore' = baselineScore,
+    bestScore' = bestScore,
+    bestId' = bestId,
+    stopped' = stopped,
+    wasStopped' = stopped,
+    prevLegCount' = legCount,
+    prevSpentBudget' = spentBudget,
+    prevReservedBudget' = reservedBudget,
+    prevBestScore' = bestScore,
+    prevBestId' = bestId,
+    prevPromotedIds' = promotedIds,
   }
 
-  // Request cooperative stop; prevents further spawns and promotions.
+  // Request cooperative stop; forbids further spawns and promotions while allowing active legs to drain.
   action requestStop: bool = all {
     not(stopped),
-    stopped' = true,
     legCount' = legCount,
-    maxLegs' = maxLegs,
-    activeLegs' = activeLegs,
-    maxParallel' = maxParallel,
-    spentBudget' = spentBudget,
-    budgetCap' = budgetCap,
-    bestScore' = bestScore,
-    baselineScore' = baselineScore,
-    bestId' = bestId,
+    activeLegIds' = activeLegIds,
     promotedIds' = promotedIds,
+    rejectedIds' = rejectedIds,
+    wipedIds' = wipedIds,
     keptIds' = keptIds,
+    legScores' = legScores,
+    spentBudget' = spentBudget,
+    reservedBudget' = reservedBudget,
+    budgetCap' = budgetCap,
+    maxLegs' = maxLegs,
+    maxParallel' = maxParallel,
     direction' = direction,
+    baselineScore' = baselineScore,
+    bestScore' = bestScore,
+    bestId' = bestId,
+    stopped' = true,
+    wasStopped' = stopped,
+    prevLegCount' = legCount,
+    prevSpentBudget' = spentBudget,
+    prevReservedBudget' = reservedBudget,
+    prevBestScore' = bestScore,
+    prevBestId' = bestId,
+    prevPromotedIds' = promotedIds,
   }
 
-  // Next-state relation.
-  action step: bool = {
-    nondet candidateScore = (bestScore + 1).to(bestScore + 10).oneOf()
-    any {
-      spawnLeg,
-      commitPromoted(candidateScore),
-      commitRejected,
-      wipeLeg,
-      pruneSnapshots,
-      requestStop,
+  // Resolve any active leg out-of-order with improving, equal, worse, tampered, or failed outcomes.
+  action resolveActiveLeg: bool = {
+    all {
+      activeLegIds.size() > 0,
+      nondet id = activeLegIds.oneOf()
+      nondet candidateScore = (bestScore - 10).to(bestScore + 10).oneOf()
+      nondet actualCost = Set(0, 5, LEG_COST).oneOf()
+      nondet tampered = Set(false, true).oneOf()
+      nondet exitOk = Set(false, true).oneOf()
+      any {
+        commitPromoted(id, candidateScore, actualCost, tampered, exitOk),
+        commitRejected(id, candidateScore, actualCost, tampered, exitOk),
+        wipeLeg(id, actualCost),
+      }
     }
   }
 
-  // Safety invariants
-  val budgetBounded: bool = spentBudget <= budgetCap
-  val parallelismBounded: bool = activeLegs <= maxParallel
-  val legsBounded: bool = legCount <= maxLegs
-  val bestMonotonic: bool = bestScore >= baselineScore
-  val bestAlwaysPromoted: bool = promotedIds.contains(bestId)
-  val stoppedFreezesSpawns: bool = stopped implies activeLegs >= 0
+  // Next-state relation.
+  action step: bool = any {
+    spawnLeg,
+    resolveActiveLeg,
+    pruneSnapshots,
+    requestStop,
+  }
+
+  // Strong safety invariants
+  val budgetBounded: bool =
+    spentBudget >= 0 and reservedBudget >= 0 and (spentBudget + reservedBudget <= budgetCap)
+
+  val reservationMatchesActive: bool =
+    reservedBudget == activeLegIds.size() * LEG_COST
+
+  val parallelismBounded: bool =
+    activeLegIds.size() <= maxParallel
+
+  val legsBounded: bool =
+    legCount >= 0 and legCount <= maxLegs
+
+  val bestStepMonotonic: bool =
+    notWorse(bestScore, prevBestScore, direction)
+
+  val bestVsBaseline: bool =
+    notWorse(bestScore, baselineScore, direction)
+
+  val bestAlwaysPromotedAndKept: bool =
+    promotedIds.contains(bestId) and keptIds.contains(bestId)
+
+  val bestScoreConsistent: bool =
+    legScores.keys().contains(bestId) and legScores.get(bestId) == bestScore and
+    promotedIds.forall(id => legScores.keys().contains(id) and not(isBetter(legScores.get(id), bestScore, direction)))
+
+  val lifecycleDisjoint: bool = all {
+    activeLegIds.intersect(promotedIds) == Set(),
+    activeLegIds.intersect(rejectedIds) == Set(),
+    activeLegIds.intersect(wipedIds) == Set(),
+    promotedIds.intersect(rejectedIds) == Set(),
+    promotedIds.intersect(wipedIds) == Set(),
+    rejectedIds.intersect(wipedIds) == Set(),
+  }
+
+  val stopMonotonic: bool =
+    wasStopped implies stopped
+
+  val stoppedFreezesSpawns: bool =
+    wasStopped implies (legCount == prevLegCount and reservedBudget <= prevReservedBudget and spentBudget <= prevSpentBudget + LEG_COST)
+
+  val stoppedFreezesPromotions: bool =
+    wasStopped implies (bestScore == prevBestScore and bestId == prevBestId and promotedIds == prevPromotedIds)
+
   val allInvariants: bool = all {
     budgetBounded,
+    reservationMatchesActive,
     parallelismBounded,
     legsBounded,
-    bestMonotonic,
-    bestAlwaysPromoted,
+    bestStepMonotonic,
+    bestVsBaseline,
+    bestAlwaysPromotedAndKept,
+    bestScoreConsistent,
+    lifecycleDisjoint,
+    stopMonotonic,
     stoppedFreezesSpawns,
+    stoppedFreezesPromotions,
   }
 }

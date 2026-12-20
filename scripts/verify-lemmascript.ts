@@ -1,6 +1,8 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { join, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { delimiter, dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 interface ContractStats {
   file: string;
@@ -10,14 +12,80 @@ interface ContractStats {
   exportedFunctions: number;
 }
 
-function whichBin(name: string, repoRoot: string): string | null {
-  const localBin = join(repoRoot, 'node_modules', '.bin', name);
-  if (existsSync(localBin)) return localBin;
-  const res = spawnSync('which', [name], { encoding: 'utf8' });
-  if (res.status === 0 && res.stdout.trim().length > 0) {
-    return res.stdout.trim();
+interface ExecutableSpec {
+  command: string;
+  prefixArgs: string[];
+  display: string;
+}
+
+function resolveNodeBin(): string {
+  if (typeof (globalThis as { Bun?: unknown }).Bun === 'undefined') {
+    return process.execPath;
+  }
+  const bunWhich = (globalThis as { Bun?: { which?: (cmd: string) => string | null } }).Bun?.which;
+  const found = bunWhich?.('node');
+  if (found) return found;
+  return process.platform === 'win32' ? 'node.exe' : 'node';
+}
+
+function findBinOnPath(name: string, repoRoot: string): string | null {
+  const isWin = process.platform === 'win32';
+  const pathExts = isWin
+    ? (process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD')
+        .split(';')
+        .map((ext) => ext.trim())
+        .filter((ext) => ext.length > 0)
+    : [''];
+
+  const localBinDir = join(repoRoot, 'node_modules', '.bin');
+  const localCandidates = isWin
+    ? [join(localBinDir, `${name}.cmd`), join(localBinDir, `${name}.exe`), join(localBinDir, name)]
+    : [join(localBinDir, name)];
+  for (const candidate of localCandidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+
+  const rawPath = process.env.PATH ?? '';
+  for (const dir of rawPath.split(delimiter)) {
+    if (!dir) continue;
+    for (const ext of pathExts) {
+      const candidate = join(dir, isWin ? `${name}${ext}` : name);
+      if (existsSync(candidate)) return candidate;
+    }
   }
   return null;
+}
+
+function resolveLsc(repoRoot: string): ExecutableSpec | null {
+  const lscEntry = join(repoRoot, 'node_modules', 'lemmascript', 'tools', 'dist', 'lsc.js');
+  if (existsSync(lscEntry)) {
+    return {
+      command: resolveNodeBin(),
+      prefixArgs: [lscEntry],
+      display: `${lscEntry} (via node)`,
+    };
+  }
+  const found = findBinOnPath('lsc', repoRoot);
+  if (found) {
+    return {
+      command: found,
+      prefixArgs: [],
+      display: found,
+    };
+  }
+  return null;
+}
+
+function runExec(
+  spec: ExecutableSpec,
+  args: string[],
+  encoding: 'utf8' | 'inherit',
+): ReturnType<typeof spawnSync> {
+  const isCmdShim = process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(spec.command);
+  return spawnSync(spec.command, [...spec.prefixArgs, ...args], {
+    ...(encoding === 'utf8' ? { encoding: 'utf8' as const } : { stdio: 'inherit' as const }),
+    ...(isCmdShim ? { shell: true } : {}),
+  });
 }
 
 function auditContractFile(repoRoot: string, relPath: string): ContractStats {
@@ -46,7 +114,8 @@ function auditContractFile(repoRoot: string, relPath: string): ContractStats {
 }
 
 function main(): void {
-  const repoRoot = resolve(import.meta.dir, '..');
+  const scriptDir = dirname(fileURLToPath(import.meta.url));
+  const repoRoot = resolve(scriptDir, '..');
   const configPath = join(repoRoot, 'lemmascript.json');
   const contractRel = 'formal/lemmascript/relay_contracts.ts';
   const contractPath = join(repoRoot, contractRel);
@@ -62,21 +131,20 @@ function main(): void {
     process.exit(1);
   }
 
-  const lscBin = whichBin('lsc', repoRoot);
-  const dafnyBin = whichBin('dafny', repoRoot);
-  const velvetDir = join(process.env.HOME ?? '', 'velvet');
-  const velvetPresent = existsSync(velvetDir);
+  const lsc = resolveLsc(repoRoot);
+  const homeDir = process.env.HOME || homedir();
+  const velvetPresent = existsSync(join(homeDir, 'velvet'));
+  const dafnyPresent = findBinOnPath('dafny', repoRoot) !== null;
 
-  console.log(`  lsc CLI:    ${lscBin ?? 'NOT FOUND'}`);
-  console.log(`  dafny:      ${dafnyBin ?? 'NOT FOUND'}`);
-  console.log(`  velvet 2:   ${velvetPresent ? velvetDir : 'NOT FOUND'}`);
+  console.log(`  lsc CLI:    ${lsc ? lsc.display : 'NOT FOUND'}`);
+  console.log(`  backend:    ${dafnyPresent ? 'dafny' : velvetPresent ? 'velvet' : 'NONE (static audit only)'}`);
 
   const stats = auditContractFile(repoRoot, contractRel);
   const totalAnnotations = stats.requiresCount + stats.ensuresCount + stats.invariantCount;
 
-  console.log(`  config:     lemmascript.json (OK)`);
+  console.log('  config:     lemmascript.json (OK)');
   console.log(
-    `  contracts:  ${stats.file} (${stats.exportedFunctions} functions, ${totalAnnotations} //@ annotations: ${stats.requiresCount} requires, ${stats.ensuresCount} ensures, ${stats.invariantCount} invariant)`
+    `  contracts:  ${stats.file} (${stats.exportedFunctions} functions, ${totalAnnotations} //@ annotations: ${stats.requiresCount} requires, ${stats.ensuresCount} ensures, ${stats.invariantCount} invariant)`,
   );
 
   if (totalAnnotations === 0) {
@@ -84,45 +152,41 @@ function main(): void {
     process.exit(1);
   }
 
-  if (lscBin) {
-    const versionRes = spawnSync(lscBin, ['version'], { encoding: 'utf8' });
-    if (versionRes.status === 0) {
+  if (lsc) {
+    const versionRes = runExec(lsc, ['version'], 'utf8');
+    if (versionRes.status === 0 && typeof versionRes.stdout === 'string') {
       console.log(`  lsc ver:    ${versionRes.stdout.trim()}`);
     }
 
-    const configRes = spawnSync(lscBin, ['config', `--config=${configPath}`, contractPath], {
-      encoding: 'utf8',
-    });
+    const configRes = runExec(lsc, ['config', `--config=${configPath}`, contractPath], 'utf8');
     if (configRes.status === 0) {
       console.log('  lsc config: OK');
     } else {
-      console.log(`  lsc config: exited ${configRes.status} (${(configRes.stderr || configRes.stdout).trim()})`);
+      const detail = `${configRes.stderr ?? ''}${configRes.stdout ?? ''}`.trim();
+      console.error(`ERROR: lsc config exited ${configRes.status}${detail ? ` (${detail})` : ''}`);
+      process.exit(configRes.status ?? 1);
     }
 
-    if (dafnyBin) {
+    if (dafnyPresent) {
       console.log(`==> Running: lsc check --backend=dafny ${contractRel}`);
-      const checkRes = spawnSync(lscBin, ['check', '--backend=dafny', `--config=${configPath}`, contractPath], {
-        stdio: 'inherit',
-      });
+      const checkRes = runExec(lsc, ['check', '--backend=dafny', `--config=${configPath}`, contractPath], 'inherit');
       process.exit(checkRes.status ?? 1);
     }
 
     if (velvetPresent) {
       console.log(`==> Running: lsc check --backend=lean ${contractRel}`);
-      const checkRes = spawnSync(lscBin, ['check', '--backend=lean', `--config=${configPath}`, contractPath], {
-        stdio: 'inherit',
-      });
+      const checkRes = runExec(lsc, ['check', '--backend=lean', `--config=${configPath}`, contractPath], 'inherit');
       process.exit(checkRes.status ?? 1);
     }
 
     console.log(
-      '==> Note: Static contract audit PASSED; backend proof generation (lsc check) skipped because neither Dafny >= 4.x nor Velvet 2 (branch lemma2) is installed in this environment.'
+      '==> STATUS: STATIC_AUDIT_ONLY (no local proof backend installed; machine-checked proof NOT executed).',
     );
     return;
   }
 
   console.log(
-    '==> Note: Static contract audit PASSED; lsc CLI not found (install lemmascript as a devDependency).'
+    '==> STATUS: STATIC_AUDIT_ONLY (lsc CLI not found; run bun install to enable lsc config validation).',
   );
 }
 

@@ -3,7 +3,7 @@
  * for the Relay Swarm dashboard panel. Strict TypeScript, no external deps.
  */
 
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -23,12 +23,19 @@ import {
 import type { AddressInfo } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import {
+  POOL_BACKUP_FILENAME,
+  POOL_INDEX_FILENAME,
+  STORE_DIRNAME,
+  getStoreDir,
+  getStorePoolBackupPath,
+  getStorePoolPath,
+} from './artifact-store.ts';
+import {
   renderDashboardHtml,
   type RenderDashboardOptions,
 } from './dashboard.ts';
 import {
   buildSnapshotFromState,
-  createDemoSnapshot,
   type ArtifactPool,
   type DashboardSnapshot,
 } from './dashboard-types.ts';
@@ -41,16 +48,17 @@ const DEFAULT_WATCH_INTERVAL_MS = 1000;
 const SSE_HEARTBEAT_INTERVAL_MS = 15_000;
 const WATCH_DEBOUNCE_MS = 50;
 
-const DASHBOARD_CSP =
-  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'";
+export const DASHBOARD_CSP =
+  "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; child-src 'none'";
 
 export interface ReadSnapshotOptions {
   title?: string;
   goal?: string;
   isLive?: boolean;
+  connected?: boolean;
   direction?: OptimizationDirection;
   allowPeerChat?: boolean;
-  useDemoIfEmpty?: boolean;
+  coordinatorConversationId?: string;
 }
 
 export interface DashboardServerOptions {
@@ -60,8 +68,8 @@ export interface DashboardServerOptions {
   snapshot?: DashboardSnapshot;
   title?: string;
   goal?: string;
-  useDemoIfEmpty?: boolean;
   watchIntervalMs?: number;
+  coordinatorConversationId?: string;
 }
 
 export interface DashboardServerHandle {
@@ -71,8 +79,27 @@ export interface DashboardServerHandle {
   close: () => Promise<void>;
 }
 
-function readPoolJson(dataDir: string): ArtifactPool | null {
-  const poolPath = join(dataDir, 'pool.json');
+export interface DashboardStateTrackerOptions {
+  dataDir?: string;
+  snapshot?: DashboardSnapshot;
+  title?: string;
+  goal?: string;
+  isLive?: boolean;
+  connected?: boolean;
+  watchIntervalMs?: number;
+  coordinatorConversationId?: string;
+}
+
+export interface DashboardStateTracker {
+  getSnapshot: () => DashboardSnapshot;
+  getJson: () => string;
+  getEtag: () => string;
+  refreshIfChanged: () => boolean;
+  subscribe: (listener: (jsonPayload: string, snapshot: DashboardSnapshot, etag: string) => void) => () => void;
+  close: () => void;
+}
+
+function parsePoolFile(poolPath: string): ArtifactPool | null {
   if (!existsSync(poolPath)) {
     return null;
   }
@@ -123,9 +150,25 @@ function readPoolJson(dataDir: string): ArtifactPool | null {
   };
 }
 
+function readPoolJson(dataDir: string): ArtifactPool | null {
+  const candidates = [
+    getStorePoolPath(dataDir),
+    getStorePoolBackupPath(dataDir),
+    join(dataDir, POOL_INDEX_FILENAME),
+  ];
+  for (const poolPath of candidates) {
+    const parsed = parsePoolFile(poolPath);
+    if (parsed !== null) {
+      return parsed;
+    }
+  }
+  return null;
+}
+
 /**
- * Reads `<dataDir>/pool.json` and JSONL audit logs via `RelayLogger`, computes
- * `ScalingMetrics`, and builds a serializable `DashboardSnapshot`.
+ * Reads `<dataDir>/store/pool.json` (with backup recovery and legacy
+ * `<dataDir>/pool.json` fallback) plus JSONL audit logs via `RelayLogger`,
+ * computes `ScalingMetrics`, and builds a serializable `DashboardSnapshot`.
  */
 export function readSnapshotFromDataDir(
   dataDir: string,
@@ -150,20 +193,17 @@ export function readSnapshotFromDataDir(
     }
   }
 
-  const hasArtifacts = (pool?.history?.length ?? 0) > 0;
-  if (options?.useDemoIfEmpty && logs.length === 0 && !hasArtifacts) {
-    return createDemoSnapshot();
-  }
-
   return buildSnapshotFromState({
     title: options?.title,
     goal: options?.goal,
     isLive: options?.isLive,
+    connected: options?.connected,
     pool,
     logs,
     metrics,
     direction,
     allowPeerChat: options?.allowPeerChat,
+    coordinatorConversationId: options?.coordinatorConversationId,
   });
 }
 
@@ -209,84 +249,89 @@ function snapshotSignature(snapshot: DashboardSnapshot): string {
   });
 }
 
+function computeEtag(sig: string): string {
+  return createHash('sha256').update(sig).digest('hex').slice(0, 32);
+}
+
 /**
- * Starts a loopback-only HTTP server serving the live Relay Swarm dashboard,
- * JSON state endpoint (`/api/state`), and SSE update stream (`/api/stream`).
+ * Tracks a live `DashboardSnapshot`, caches its serialized JSON and 32-hex
+ * SHA-256 ETag, watches `<dataDir>`, `<dataDir>/store`, and `<dataDir>/logs`
+ * (re-attaching watchers automatically as directories appear), and notifies
+ * subscribers whenever the state signature changes.
  */
-export async function startDashboardServer(
-  options?: DashboardServerOptions,
-): Promise<DashboardServerHandle> {
-  const host = options?.host ?? DEFAULT_HOST;
-  const requestedPort = options?.port ?? DEFAULT_PORT;
+export function createDashboardStateTracker(
+  options?: DashboardStateTrackerOptions,
+): DashboardStateTracker {
   const watchIntervalMs = options?.watchIntervalMs ?? DEFAULT_WATCH_INTERVAL_MS;
   const dataDir = options?.dataDir ? resolve(options.dataDir) : undefined;
+  const isLive = options?.isLive ?? true;
+  const connected = options?.connected ?? isLive;
 
   const loadSnapshot = (): DashboardSnapshot => {
     if (dataDir) {
       return readSnapshotFromDataDir(dataDir, {
         title: options?.title,
         goal: options?.goal,
-        isLive: true,
-        useDemoIfEmpty: options?.useDemoIfEmpty,
+        isLive,
+        connected,
+        coordinatorConversationId: options?.coordinatorConversationId,
       });
     }
     if (options?.snapshot) {
       return options.snapshot;
     }
-    if (options?.useDemoIfEmpty) {
-      return createDemoSnapshot();
-    }
     return buildSnapshotFromState({
       title: options?.title,
       goal: options?.goal,
-      isLive: true,
+      isLive,
+      connected,
       pool: null,
       logs: [],
       metrics: null,
+      coordinatorConversationId: options?.coordinatorConversationId,
     });
   };
 
   let currentSnapshot: DashboardSnapshot = loadSnapshot();
   let currentJson = JSON.stringify(currentSnapshot);
   let currentSig = snapshotSignature(currentSnapshot);
+  let currentEtag = computeEtag(currentSig);
 
-  const sseClients = new Set<ServerResponse>();
-  const watchers: FSWatcher[] = [];
+  const listeners = new Set<
+    (jsonPayload: string, snapshot: DashboardSnapshot, etag: string) => void
+  >();
+  const activeWatchers = new Map<string, FSWatcher>();
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
-  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
-  let closingPromise: Promise<void> | null = null;
   let isClosed = false;
 
-  const broadcastState = (jsonPayload: string): void => {
-    const chunk = `data: ${jsonPayload}\n\n`;
-    for (const client of sseClients) {
-      if (client.writableEnded || client.destroyed) {
-        sseClients.delete(client);
-        continue;
-      }
+  const notifyListeners = (): void => {
+    for (const listener of listeners) {
       try {
-        client.write(chunk);
+        listener(currentJson, currentSnapshot, currentEtag);
       } catch {
-        sseClients.delete(client);
+        // Isolate subscriber failures so other listeners keep receiving updates
       }
     }
   };
 
-  const refreshIfChanged = (): void => {
-    if (isClosed || !dataDir) return;
+  const refreshIfChanged = (): boolean => {
+    if (isClosed || !dataDir) return false;
+    attachMissingWatchers();
     let nextSnapshot: DashboardSnapshot;
     try {
       nextSnapshot = loadSnapshot();
     } catch {
-      return;
+      return false;
     }
     const nextSig = snapshotSignature(nextSnapshot);
-    if (nextSig === currentSig) return;
+    if (nextSig === currentSig) return false;
     currentSnapshot = nextSnapshot;
     currentJson = JSON.stringify(nextSnapshot);
     currentSig = nextSig;
-    broadcastState(currentJson);
+    currentEtag = computeEtag(nextSig);
+    notifyListeners();
+    return true;
   };
 
   const scheduleRefresh = (): void => {
@@ -304,7 +349,7 @@ export async function startDashboardServer(
     targetDir: string,
     filter: (filename: string | null) => boolean,
   ): void => {
-    if (!existsSync(targetDir)) return;
+    if (isClosed || activeWatchers.has(targetDir) || !existsSync(targetDir)) return;
     try {
       const watcher = watch(targetDir, { persistent: false }, (_event, filename) => {
         const name = typeof filename === 'string' ? filename : null;
@@ -313,13 +358,144 @@ export async function startDashboardServer(
         }
       });
       watcher.on('error', () => {
-        // Ignore transient watch errors on deleted/replaced directories
+        activeWatchers.delete(targetDir);
+        try {
+          watcher.close();
+        } catch {
+          // Ignore close errors after watch failure
+        }
       });
-      watchers.push(watcher);
+      activeWatchers.set(targetDir, watcher);
     } catch {
       // Fall back to polling interval if fs.watch is unavailable
     }
   };
+
+  const attachMissingWatchers = (): void => {
+    if (!dataDir || isClosed) return;
+    const storeDir = getStoreDir(dataDir);
+    const logsDir = join(dataDir, 'logs');
+    for (const [dir, existing] of activeWatchers) {
+      if (!existsSync(dir)) {
+        activeWatchers.delete(dir);
+        try {
+          existing.close();
+        } catch {
+          // Ignore close errors for removed directories
+        }
+      }
+    }
+    tryWatch(
+      dataDir,
+      (name) =>
+        name === null ||
+        name === POOL_INDEX_FILENAME ||
+        name === STORE_DIRNAME ||
+        name === 'logs',
+    );
+    tryWatch(
+      storeDir,
+      (name) =>
+        name === null ||
+        name === POOL_INDEX_FILENAME ||
+        name === POOL_BACKUP_FILENAME,
+    );
+    tryWatch(
+      logsDir,
+      (name) => name === null || name.endsWith('.jsonl'),
+    );
+  };
+
+  if (dataDir) {
+    attachMissingWatchers();
+    if (watchIntervalMs > 0) {
+      pollTimer = setInterval(refreshIfChanged, watchIntervalMs);
+      if (typeof pollTimer.unref === 'function') {
+        pollTimer.unref();
+      }
+    }
+  }
+
+  return {
+    getSnapshot: () => currentSnapshot,
+    getJson: () => currentJson,
+    getEtag: () => currentEtag,
+    refreshIfChanged,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    close: () => {
+      if (isClosed) return;
+      isClosed = true;
+      if (debounceTimer !== null) {
+        clearTimeout(debounceTimer);
+        debounceTimer = null;
+      }
+      if (pollTimer !== null) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      for (const watcher of activeWatchers.values()) {
+        try {
+          watcher.close();
+        } catch {
+          // Ignore close errors
+        }
+      }
+      activeWatchers.clear();
+      listeners.clear();
+    },
+  };
+}
+
+/**
+ * Starts a loopback-only HTTP server serving the live Relay Swarm dashboard,
+ * JSON state endpoint (`/api/state` with `?etag=` negotiation), and SSE update
+ * stream (`/api/stream`).
+ */
+export async function startDashboardServer(
+  options?: DashboardServerOptions,
+): Promise<DashboardServerHandle> {
+  const host = options?.host ?? DEFAULT_HOST;
+  const requestedPort = options?.port ?? DEFAULT_PORT;
+  const tracker = createDashboardStateTracker({
+    dataDir: options?.dataDir,
+    snapshot: options?.snapshot,
+    title: options?.title,
+    goal: options?.goal,
+    isLive: true,
+    connected: true,
+    watchIntervalMs: options?.watchIntervalMs,
+    coordinatorConversationId: options?.coordinatorConversationId,
+  });
+
+  const sseClients = new Set<ServerResponse>();
+  let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  let closingPromise: Promise<void> | null = null;
+  let isClosed = false;
+  let boundPort = requestedPort;
+
+  const broadcastState = (jsonPayload: string): void => {
+    const chunk = `data: ${jsonPayload}\n\n`;
+    for (const client of sseClients) {
+      if (client.writableEnded || client.destroyed) {
+        sseClients.delete(client);
+        continue;
+      }
+      try {
+        client.write(chunk);
+      } catch {
+        sseClients.delete(client);
+      }
+    }
+  };
+
+  const unsubscribe = tracker.subscribe((jsonPayload) => {
+    broadcastState(jsonPayload);
+  });
 
   const handleRequest = (req: IncomingMessage, res: ServerResponse): void => {
     if (req.method !== 'GET') {
@@ -334,10 +510,11 @@ export async function startDashboardServer(
     }
 
     let pathname = '/';
+    let parsedUrl: URL | null = null;
     try {
-      const parsedUrl = new URL(
+      parsedUrl = new URL(
         req.url ?? '/',
-        `http://${formatHostForUrl(host)}:${requestedPort}`,
+        `http://${formatHostForUrl(host)}:${boundPort}`,
       );
       pathname = parsedUrl.pathname;
     } catch {
@@ -345,8 +522,10 @@ export async function startDashboardServer(
     }
 
     if (pathname === '/' || pathname === '/index.html') {
-      const html = renderDashboardHtml(currentSnapshot, {
+      const html = renderDashboardHtml(tracker.getSnapshot(), {
         sseUrl: '/api/stream',
+        stateUrl: '/api/state',
+        pollIntervalMs: 2000,
       });
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
@@ -359,12 +538,28 @@ export async function startDashboardServer(
     }
 
     if (pathname === '/api/state') {
+      const etag = tracker.getEtag();
+      const clientEtag = parsedUrl?.searchParams.get('etag');
+      if (clientEtag && clientEtag === etag) {
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'no-cache',
+        });
+        res.end(JSON.stringify({ unchanged: true, etag }));
+        return;
+      }
       res.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8',
         'X-Content-Type-Options': 'nosniff',
-        'Cache-Control': 'no-store',
+        'Cache-Control': 'no-cache',
       });
-      res.end(currentJson);
+      res.end(
+        JSON.stringify({
+          ...tracker.getSnapshot(),
+          etag,
+        }),
+      );
       return;
     }
 
@@ -388,7 +583,7 @@ export async function startDashboardServer(
       res.on('error', cleanupClient);
 
       try {
-        res.write(`data: ${currentJson}\n\n`);
+        res.write(`data: ${tracker.getJson()}\n\n`);
       } catch {
         cleanupClient();
       }
@@ -420,7 +615,7 @@ export async function startDashboardServer(
   });
 
   const address = server.address() as AddressInfo | null;
-  const boundPort = address?.port ?? requestedPort;
+  boundPort = address?.port ?? requestedPort;
   const url = `http://${formatHostForUrl(host)}:${boundPort}/`;
 
   heartbeatTimer = setInterval(() => {
@@ -441,45 +636,17 @@ export async function startDashboardServer(
     heartbeatTimer.unref();
   }
 
-  if (dataDir) {
-    tryWatch(dataDir, (name) => name === null || name === 'pool.json' || name === 'logs');
-    tryWatch(
-      join(dataDir, 'logs'),
-      (name) => name === null || name.endsWith('.jsonl'),
-    );
-    if (watchIntervalMs > 0) {
-      pollTimer = setInterval(refreshIfChanged, watchIntervalMs);
-      if (typeof pollTimer.unref === 'function') {
-        pollTimer.unref();
-      }
-    }
-  }
-
   const close = (): Promise<void> => {
     if (closingPromise) return closingPromise;
     isClosed = true;
 
-    if (debounceTimer !== null) {
-      clearTimeout(debounceTimer);
-      debounceTimer = null;
-    }
     if (heartbeatTimer !== null) {
       clearInterval(heartbeatTimer);
       heartbeatTimer = null;
     }
-    if (pollTimer !== null) {
-      clearInterval(pollTimer);
-      pollTimer = null;
-    }
 
-    for (const watcher of watchers) {
-      try {
-        watcher.close();
-      } catch {
-        // Ignore close errors
-      }
-    }
-    watchers.length = 0;
+    unsubscribe();
+    tracker.close();
 
     for (const client of sseClients) {
       try {

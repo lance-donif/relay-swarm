@@ -2,6 +2,42 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { scoreDelta, type LegLogEntry, type OptimizationDirection } from "./types.ts";
 
+function normalizeZero(n: number): number {
+  return Object.is(n, -0) ? 0 : n;
+}
+
+function normalizeFiniteOrSame(n: number): number {
+  return Number.isFinite(n) ? normalizeZero(n) : n;
+}
+
+function normalizeEntryNumbers(entry: LegLogEntry): LegLogEntry {
+  const target = entry.target
+    ? {
+        ...entry.target,
+        baselineScore: normalizeFiniteOrSame(entry.target.baselineScore),
+        targetScore: normalizeFiniteOrSame(entry.target.targetScore),
+        aggressiveness: normalizeFiniteOrSame(entry.target.aggressiveness),
+        ...(entry.target.theoreticalOptimum !== undefined
+          ? { theoreticalOptimum: normalizeFiniteOrSame(entry.target.theoreticalOptimum) }
+          : {}),
+      }
+    : entry.target;
+  const evalResult = entry.evalResult
+    ? {
+        ...entry.evalResult,
+        score: normalizeFiniteOrSame(entry.evalResult.score),
+      }
+    : entry.evalResult;
+  return {
+    ...entry,
+    costUsd: normalizeFiniteOrSame(entry.costUsd),
+    durationMs: normalizeFiniteOrSame(entry.durationMs),
+    finalScore: entry.finalScore === null ? null : normalizeFiniteOrSame(entry.finalScore),
+    target,
+    evalResult,
+  };
+}
+
 function splitLines(text: string): string[] {
   if (text.length === 0) return [];
   return text.split(/\r?\n/);
@@ -192,13 +228,16 @@ function computeScalingMetrics(
   const totalLegs = entries.length;
   const breakthroughRate = totalLegs === 0 ? 0 : improvedLegs / totalLegs;
   const wipeRate = totalLegs === 0 ? 0 : wipedLegs / totalLegs;
-  const medianDurationMs = computeMedian(durations);
-  const costPerImprovementUsd = improvedLegs === 0 ? null : totalCostUsd / improvedLegs;
+  const medianDurationMs = normalizeZero(computeMedian(durations));
+  const normalizedTotalCostUsd = normalizeZero(totalCostUsd);
+  const costPerImprovementUsd = improvedLegs === 0 ? null : normalizeZero(normalizedTotalCostUsd / improvedLegs);
+  const normalizedBaselineScore = baselineScore === null ? null : normalizeZero(baselineScore);
+  const normalizedBestScore = bestScore === null ? null : normalizeZero(bestScore);
 
   let totalDelta: number | null = null;
-  if (baselineScore !== null && bestScore !== null) {
-    const rawDelta = scoreDelta(bestScore, baselineScore, direction);
-    totalDelta = Number.isFinite(rawDelta) ? rawDelta : null;
+  if (normalizedBaselineScore !== null && normalizedBestScore !== null) {
+    const rawDelta = scoreDelta(normalizedBestScore, normalizedBaselineScore, direction);
+    totalDelta = Number.isFinite(rawDelta) ? normalizeZero(rawDelta) : null;
   }
 
   return {
@@ -210,13 +249,13 @@ function computeScalingMetrics(
       breakthroughRate,
       wipeRate,
       medianDurationMs,
-      totalCostUsd,
+      totalCostUsd: normalizedTotalCostUsd,
       costPerImprovementUsd,
-      baselineScore,
-      bestScore,
+      baselineScore: normalizedBaselineScore,
+      bestScore: normalizedBestScore,
       totalDelta,
     },
-    totalDurationMs,
+    totalDurationMs: normalizeZero(totalDurationMs),
   };
 }
 
@@ -237,7 +276,7 @@ export class RelayLogger {
   append(entry: LegLogEntry): void {
     const dir = path.dirname(this.logFilePath);
     fs.mkdirSync(dir, { recursive: true });
-    fs.appendFileSync(this.logFilePath, `${JSON.stringify(entry)}\n`, "utf8");
+    fs.appendFileSync(this.logFilePath, `${JSON.stringify(normalizeEntryNumbers(entry))}\n`, "utf8");
   }
 
   readAll(): LegLogEntry[] {
@@ -270,12 +309,12 @@ export class RelayLogger {
 
     return entries.map((entry) => {
       const costUsd = typeof entry.costUsd === "number" && Number.isFinite(entry.costUsd)
-        ? entry.costUsd
+        ? normalizeZero(entry.costUsd)
         : 0;
-      cumulativeCostUsd += costUsd;
+      cumulativeCostUsd = normalizeZero(cumulativeCostUsd + costUsd);
       const score =
         typeof entry.finalScore === "number" && Number.isFinite(entry.finalScore)
-          ? entry.finalScore
+          ? normalizeZero(entry.finalScore)
           : null;
 
       return {
@@ -318,9 +357,9 @@ export class RelayLogger {
       totalLegs: entries.length,
       improvedLegs,
       wipedLegs,
-      totalCostUsd,
-      totalDurationMs,
-      bestScore,
+      totalCostUsd: normalizeZero(totalCostUsd),
+      totalDurationMs: normalizeZero(totalDurationMs),
+      bestScore: bestScore === null ? null : normalizeZero(bestScore),
     };
   }
 

@@ -17,6 +17,11 @@
       "reason": "Gemini CLI extension manifest"
     },
     {
+      "file": "hooks.json",
+      "kind": "agy-hook",
+      "reason": "Agy root lifecycle hooks config"
+    },
+    {
       "file": "hooks/hooks.json",
       "kind": "codex-hook",
       "reason": "Codex lifecycle hooks config (read-only trace)"
@@ -32,6 +37,11 @@
       "reason": "Agy plugin manifest"
     },
     {
+      "file": "scripts/build-agy-plugin.ts",
+      "kind": "build-script",
+      "reason": "package.json script \"build:agy\""
+    },
+    {
       "file": "scripts/check-reachability.ts",
       "kind": "verify-script",
       "reason": "package.json script \"verify:reachability\""
@@ -42,14 +52,14 @@
       "reason": "CLI panel server/exporter"
     },
     {
-      "file": "scripts/relay-hook.sh",
-      "kind": "agy-hook",
-      "reason": "Agy lifecycle hook entrypoint"
-    },
-    {
       "file": "scripts/verify-dynamic.ts",
       "kind": "verify-script",
       "reason": "package.json script \"verify:dynamic\""
+    },
+    {
+      "file": "scripts/verify-formal.ts",
+      "kind": "verify-script",
+      "reason": "package.json script \"verify:formal\""
     },
     {
       "file": "scripts/verify-lemmascript.ts",
@@ -57,7 +67,7 @@
       "reason": "package.json script \"verify:lemmascript\""
     },
     {
-      "file": "scripts/verify-quint.sh",
+      "file": "scripts/verify-quint.ts",
       "kind": "verify-script",
       "reason": "package.json script \"verify:quint\""
     },
@@ -67,15 +77,62 @@
       "reason": "package.json script \"verify:z3\""
     },
     {
+      "file": "sidecars/relay_board/sidecar.json",
+      "kind": "agy-sidecar",
+      "reason": "Agy sidecar manifest"
+    },
+    {
       "file": "src/index.ts",
       "kind": "public-export",
       "reason": "Public library entrypoint"
+    },
+    {
+      "file": "src/mcp-server.ts",
+      "kind": "cli",
+      "reason": "package.json script \"mcp\""
+    },
+    {
+      "file": "tests/codex-hooks.test.ts",
+      "kind": "test",
+      "reason": "Bun test entrypoint"
+    },
+    {
+      "file": "tests/codex-plugin.test.ts",
+      "kind": "test",
+      "reason": "Bun test entrypoint"
+    },
+    {
+      "file": "tests/dashboard.test.ts",
+      "kind": "test",
+      "reason": "Bun test entrypoint"
+    },
+    {
+      "file": "tests/gemini-extension.test.ts",
+      "kind": "test",
+      "reason": "Bun test entrypoint"
+    },
+    {
+      "file": "tests/pbt-fast-check.test.ts",
+      "kind": "test",
+      "reason": "Bun test entrypoint"
+    },
+    {
+      "file": "tests/relay-swarm.test.ts",
+      "kind": "test",
+      "reason": "Bun test entrypoint"
+    },
+    {
+      "file": "tests/sidecar.test.ts",
+      "kind": "test",
+      "reason": "Bun test entrypoint"
     }
   ],
   "summary": {
-    "entrypointCount": 14,
-    "reachableCount": 41,
-    "edgeCount": 71,
+    "entrypointCount": 25,
+    "reachableCount": 54,
+    "runtimeReachableCount": 38,
+    "buildOrTestOnlyCount": 16,
+    "edgeCount": 112,
     "brokenEdgeCount": 0,
     "cycleCount": 0,
     "src": {
@@ -84,22 +141,76 @@
       "unreachable": []
     },
     "scripts": {
-      "total": 12,
-      "reachable": 12,
-      "unreachable": []
+      "total": 15,
+      "reachable": 14,
+      "unreachable": [
+        "scripts/relay-hook.sh"
+      ]
     },
     "tests": {
-      "total": 6,
-      "reachable": 1,
-      "unreachable": [
-        "tests/codex-hooks.test.ts",
-        "tests/codex-plugin.test.ts",
-        "tests/dashboard.test.ts",
-        "tests/gemini-extension.test.ts",
-        "tests/relay-swarm.test.ts"
-      ]
+      "total": 9,
+      "reachable": 9,
+      "unreachable": []
     }
   },
+  "runtimeReachable": [
+    ".codex-plugin/plugin.json",
+    ".mcp.json",
+    "CONTEXT.md",
+    "agents/relay-worker.md",
+    "agents/stall-judge.md",
+    "assets/logo.svg",
+    "gemini-extension.json",
+    "hooks.json",
+    "hooks/hooks.json",
+    "mcp_config.json",
+    "plugin.json",
+    "rules/AGENTS.md",
+    "scripts/codex-hook-core.mjs",
+    "scripts/codex-hook.mjs",
+    "scripts/codex-mcp.mjs",
+    "scripts/open-panel.ts",
+    "scripts/relay-hook.mjs",
+    "scripts/run-mcp.mjs",
+    "scripts/run-mcp.sh",
+    "sidecars/relay_board/main.mjs",
+    "sidecars/relay_board/package.json",
+    "sidecars/relay_board/sidecar.json",
+    "skills/relay-swarm/SKILL.md",
+    "skills/relay-swarm/references/swarm-scaling.md",
+    "src/artifact-store.ts",
+    "src/bee-avatars.ts",
+    "src/config.ts",
+    "src/dashboard-server.ts",
+    "src/dashboard-types.ts",
+    "src/dashboard.ts",
+    "src/evaluator.ts",
+    "src/index.ts",
+    "src/judge.ts",
+    "src/logger.ts",
+    "src/mcp-server.ts",
+    "src/scheduler.ts",
+    "src/target-generator.ts",
+    "src/types.ts"
+  ],
+  "buildOrTestOnly": [
+    "scripts/build-agy-plugin.ts",
+    "scripts/check-reachability.ts",
+    "scripts/verify-dynamic.ts",
+    "scripts/verify-formal.ts",
+    "scripts/verify-lemmascript.ts",
+    "scripts/verify-quint.ts",
+    "scripts/verify-z3.ts",
+    "tests/codex-hooks.test.ts",
+    "tests/codex-plugin.test.ts",
+    "tests/dashboard.test.ts",
+    "tests/fixtures/dashboard-fixture.ts",
+    "tests/gemini-extension.test.ts",
+    "tests/pbt-fast-check.test.ts",
+    "tests/pbt-harness.ts",
+    "tests/relay-swarm.test.ts",
+    "tests/sidecar.test.ts"
+  ],
   "reachable": {
     ".codex-plugin/plugin.json": {
       "file": ".codex-plugin/plugin.json",
@@ -165,17 +276,6 @@
       "inDegree": 2,
       "outDegree": 0
     },
-    "formal/quint/relay_swarm.qnt": {
-      "file": "formal/quint/relay_swarm.qnt",
-      "depth": 1,
-      "shortestPath": [
-        "scripts/verify-quint.sh",
-        "formal/quint/relay_swarm.qnt"
-      ],
-      "entrypointKind": "verify-script",
-      "inDegree": 1,
-      "outDegree": 0
-    },
     "gemini-extension.json": {
       "file": "gemini-extension.json",
       "depth": 0,
@@ -185,6 +285,16 @@
       "entrypointKind": "gemini-manifest",
       "inDegree": 0,
       "outDegree": 2
+    },
+    "hooks.json": {
+      "file": "hooks.json",
+      "depth": 0,
+      "shortestPath": [
+        "hooks.json"
+      ],
+      "entrypointKind": "agy-hook",
+      "inDegree": 1,
+      "outDegree": 1
     },
     "hooks/hooks.json": {
       "file": "hooks/hooks.json",
@@ -214,16 +324,26 @@
       ],
       "entrypointKind": "agy-manifest",
       "inDegree": 0,
-      "outDegree": 7
+      "outDegree": 11
     },
-    "rules/relay-isolation.md": {
-      "file": "rules/relay-isolation.md",
+    "rules/AGENTS.md": {
+      "file": "rules/AGENTS.md",
       "depth": 1,
       "shortestPath": [
         "plugin.json",
-        "rules/relay-isolation.md"
+        "rules/AGENTS.md"
       ],
       "entrypointKind": "agy-manifest",
+      "inDegree": 1,
+      "outDegree": 0
+    },
+    "scripts/build-agy-plugin.ts": {
+      "file": "scripts/build-agy-plugin.ts",
+      "depth": 0,
+      "shortestPath": [
+        "scripts/build-agy-plugin.ts"
+      ],
+      "entrypointKind": "build-script",
       "inDegree": 1,
       "outDegree": 0
     },
@@ -239,14 +359,13 @@
     },
     "scripts/codex-hook-core.mjs": {
       "file": "scripts/codex-hook-core.mjs",
-      "depth": 2,
+      "depth": 1,
       "shortestPath": [
-        "hooks/hooks.json",
-        "scripts/codex-hook.mjs",
+        "tests/codex-hooks.test.ts",
         "scripts/codex-hook-core.mjs"
       ],
-      "entrypointKind": "codex-hook",
-      "inDegree": 1,
+      "entrypointKind": "test",
+      "inDegree": 2,
       "outDegree": 0
     },
     "scripts/codex-hook.mjs": {
@@ -268,7 +387,7 @@
         "scripts/codex-mcp.mjs"
       ],
       "entrypointKind": "codex-mcp",
-      "inDegree": 1,
+      "inDegree": 2,
       "outDegree": 1
     },
     "scripts/open-panel.ts": {
@@ -285,21 +404,22 @@
       "file": "scripts/relay-hook.mjs",
       "depth": 1,
       "shortestPath": [
-        "scripts/relay-hook.sh",
+        "hooks.json",
         "scripts/relay-hook.mjs"
       ],
       "entrypointKind": "agy-hook",
       "inDegree": 1,
       "outDegree": 0
     },
-    "scripts/relay-hook.sh": {
-      "file": "scripts/relay-hook.sh",
-      "depth": 0,
+    "scripts/run-mcp.mjs": {
+      "file": "scripts/run-mcp.mjs",
+      "depth": 1,
       "shortestPath": [
-        "scripts/relay-hook.sh"
+        "mcp_config.json",
+        "scripts/run-mcp.mjs"
       ],
-      "entrypointKind": "agy-hook",
-      "inDegree": 0,
+      "entrypointKind": "agy-mcp",
+      "inDegree": 1,
       "outDegree": 1
     },
     "scripts/run-mcp.sh": {
@@ -310,7 +430,7 @@
         "scripts/run-mcp.sh"
       ],
       "entrypointKind": "gemini-manifest",
-      "inDegree": 2,
+      "inDegree": 1,
       "outDegree": 1
     },
     "scripts/verify-dynamic.ts": {
@@ -323,6 +443,16 @@
       "inDegree": 0,
       "outDegree": 3
     },
+    "scripts/verify-formal.ts": {
+      "file": "scripts/verify-formal.ts",
+      "depth": 0,
+      "shortestPath": [
+        "scripts/verify-formal.ts"
+      ],
+      "entrypointKind": "verify-script",
+      "inDegree": 0,
+      "outDegree": 0
+    },
     "scripts/verify-lemmascript.ts": {
       "file": "scripts/verify-lemmascript.ts",
       "depth": 0,
@@ -333,15 +463,15 @@
       "inDegree": 0,
       "outDegree": 0
     },
-    "scripts/verify-quint.sh": {
-      "file": "scripts/verify-quint.sh",
+    "scripts/verify-quint.ts": {
+      "file": "scripts/verify-quint.ts",
       "depth": 0,
       "shortestPath": [
-        "scripts/verify-quint.sh"
+        "scripts/verify-quint.ts"
       ],
       "entrypointKind": "verify-script",
       "inDegree": 0,
-      "outDegree": 1
+      "outDegree": 0
     },
     "scripts/verify-z3.ts": {
       "file": "scripts/verify-z3.ts",
@@ -352,6 +482,38 @@
       "entrypointKind": "verify-script",
       "inDegree": 0,
       "outDegree": 0
+    },
+    "sidecars/relay_board/main.mjs": {
+      "file": "sidecars/relay_board/main.mjs",
+      "depth": 1,
+      "shortestPath": [
+        "plugin.json",
+        "sidecars/relay_board/main.mjs"
+      ],
+      "entrypointKind": "agy-manifest",
+      "inDegree": 2,
+      "outDegree": 3
+    },
+    "sidecars/relay_board/package.json": {
+      "file": "sidecars/relay_board/package.json",
+      "depth": 1,
+      "shortestPath": [
+        "plugin.json",
+        "sidecars/relay_board/package.json"
+      ],
+      "entrypointKind": "agy-manifest",
+      "inDegree": 1,
+      "outDegree": 0
+    },
+    "sidecars/relay_board/sidecar.json": {
+      "file": "sidecars/relay_board/sidecar.json",
+      "depth": 0,
+      "shortestPath": [
+        "sidecars/relay_board/sidecar.json"
+      ],
+      "entrypointKind": "agy-sidecar",
+      "inDegree": 1,
+      "outDegree": 1
     },
     "skills/relay-swarm/SKILL.md": {
       "file": "skills/relay-swarm/SKILL.md",
@@ -383,7 +545,7 @@
         "src/artifact-store.ts"
       ],
       "entrypointKind": "public-export",
-      "inDegree": 3,
+      "inDegree": 7,
       "outDegree": 1
     },
     "src/bee-avatars.ts": {
@@ -394,7 +556,7 @@
         "src/bee-avatars.ts"
       ],
       "entrypointKind": "public-export",
-      "inDegree": 3,
+      "inDegree": 5,
       "outDegree": 0
     },
     "src/config.ts": {
@@ -416,8 +578,8 @@
         "src/dashboard-server.ts"
       ],
       "entrypointKind": "cli",
-      "inDegree": 3,
-      "outDegree": 4
+      "inDegree": 6,
+      "outDegree": 5
     },
     "src/dashboard-types.ts": {
       "file": "src/dashboard-types.ts",
@@ -427,7 +589,7 @@
         "src/dashboard-types.ts"
       ],
       "entrypointKind": "cli",
-      "inDegree": 5,
+      "inDegree": 7,
       "outDegree": 3
     },
     "src/dashboard.ts": {
@@ -438,7 +600,7 @@
         "src/dashboard.ts"
       ],
       "entrypointKind": "public-export",
-      "inDegree": 2,
+      "inDegree": 5,
       "outDegree": 2
     },
     "src/evaluator.ts": {
@@ -449,7 +611,7 @@
         "src/evaluator.ts"
       ],
       "entrypointKind": "verify-script",
-      "inDegree": 4,
+      "inDegree": 8,
       "outDegree": 1
     },
     "src/index.ts": {
@@ -459,7 +621,7 @@
         "src/index.ts"
       ],
       "entrypointKind": "public-export",
-      "inDegree": 1,
+      "inDegree": 3,
       "outDegree": 13
     },
     "src/judge.ts": {
@@ -471,7 +633,7 @@
       ],
       "entrypointKind": "public-export",
       "inDegree": 3,
-      "outDegree": 1
+      "outDegree": 2
     },
     "src/logger.ts": {
       "file": "src/logger.ts",
@@ -481,19 +643,18 @@
         "src/logger.ts"
       ],
       "entrypointKind": "public-export",
-      "inDegree": 5,
+      "inDegree": 7,
       "outDegree": 1
     },
     "src/mcp-server.ts": {
       "file": "src/mcp-server.ts",
-      "depth": 1,
+      "depth": 0,
       "shortestPath": [
-        "src/index.ts",
         "src/mcp-server.ts"
       ],
-      "entrypointKind": "public-export",
-      "inDegree": 3,
-      "outDegree": 9
+      "entrypointKind": "cli",
+      "inDegree": 8,
+      "outDegree": 8
     },
     "src/scheduler.ts": {
       "file": "src/scheduler.ts",
@@ -503,7 +664,7 @@
         "src/scheduler.ts"
       ],
       "entrypointKind": "public-export",
-      "inDegree": 1,
+      "inDegree": 2,
       "outDegree": 7
     },
     "src/target-generator.ts": {
@@ -525,8 +686,69 @@
         "src/types.ts"
       ],
       "entrypointKind": "public-export",
-      "inDegree": 11,
+      "inDegree": 12,
       "outDegree": 0
+    },
+    "tests/codex-hooks.test.ts": {
+      "file": "tests/codex-hooks.test.ts",
+      "depth": 0,
+      "shortestPath": [
+        "tests/codex-hooks.test.ts"
+      ],
+      "entrypointKind": "test",
+      "inDegree": 0,
+      "outDegree": 3
+    },
+    "tests/codex-plugin.test.ts": {
+      "file": "tests/codex-plugin.test.ts",
+      "depth": 0,
+      "shortestPath": [
+        "tests/codex-plugin.test.ts"
+      ],
+      "entrypointKind": "test",
+      "inDegree": 0,
+      "outDegree": 7
+    },
+    "tests/dashboard.test.ts": {
+      "file": "tests/dashboard.test.ts",
+      "depth": 0,
+      "shortestPath": [
+        "tests/dashboard.test.ts"
+      ],
+      "entrypointKind": "test",
+      "inDegree": 0,
+      "outDegree": 5
+    },
+    "tests/fixtures/dashboard-fixture.ts": {
+      "file": "tests/fixtures/dashboard-fixture.ts",
+      "depth": 1,
+      "shortestPath": [
+        "tests/dashboard.test.ts",
+        "tests/fixtures/dashboard-fixture.ts"
+      ],
+      "entrypointKind": "test",
+      "inDegree": 2,
+      "outDegree": 4
+    },
+    "tests/gemini-extension.test.ts": {
+      "file": "tests/gemini-extension.test.ts",
+      "depth": 0,
+      "shortestPath": [
+        "tests/gemini-extension.test.ts"
+      ],
+      "entrypointKind": "test",
+      "inDegree": 0,
+      "outDegree": 0
+    },
+    "tests/pbt-fast-check.test.ts": {
+      "file": "tests/pbt-fast-check.test.ts",
+      "depth": 0,
+      "shortestPath": [
+        "tests/pbt-fast-check.test.ts"
+      ],
+      "entrypointKind": "test",
+      "inDegree": 0,
+      "outDegree": 9
     },
     "tests/pbt-harness.ts": {
       "file": "tests/pbt-harness.ts",
@@ -536,7 +758,27 @@
         "tests/pbt-harness.ts"
       ],
       "entrypointKind": "verify-script",
-      "inDegree": 1,
+      "inDegree": 4,
+      "outDegree": 0
+    },
+    "tests/relay-swarm.test.ts": {
+      "file": "tests/relay-swarm.test.ts",
+      "depth": 0,
+      "shortestPath": [
+        "tests/relay-swarm.test.ts"
+      ],
+      "entrypointKind": "test",
+      "inDegree": 0,
+      "outDegree": 4
+    },
+    "tests/sidecar.test.ts": {
+      "file": "tests/sidecar.test.ts",
+      "depth": 0,
+      "shortestPath": [
+        "tests/sidecar.test.ts"
+      ],
+      "entrypointKind": "test",
+      "inDegree": 0,
       "outDegree": 0
     }
   },
@@ -590,6 +832,12 @@
       "specifier": "${extensionPath}${/}scripts${/}run-mcp.sh"
     },
     {
+      "from": "hooks.json",
+      "to": "scripts/relay-hook.mjs",
+      "kind": "manifest-ref",
+      "specifier": "./scripts/relay-hook.mjs"
+    },
+    {
       "from": "hooks/hooks.json",
       "to": "scripts/codex-hook.mjs",
       "kind": "manifest-ref",
@@ -597,9 +845,9 @@
     },
     {
       "from": "mcp_config.json",
-      "to": "scripts/run-mcp.sh",
+      "to": "scripts/run-mcp.mjs",
       "kind": "manifest-ref",
-      "specifier": "${PLUGIN_ROOT}/scripts/run-mcp.sh"
+      "specifier": "${PLUGIN_ROOT}/scripts/run-mcp.mjs"
     },
     {
       "from": "plugin.json",
@@ -621,15 +869,39 @@
     },
     {
       "from": "plugin.json",
+      "to": "hooks.json",
+      "kind": "manifest-convention",
+      "specifier": "hooks.json"
+    },
+    {
+      "from": "plugin.json",
       "to": "mcp_config.json",
       "kind": "manifest-convention",
       "specifier": "mcp_config.json"
     },
     {
       "from": "plugin.json",
-      "to": "rules/relay-isolation.md",
+      "to": "rules/AGENTS.md",
       "kind": "manifest-convention",
       "specifier": "rules/"
+    },
+    {
+      "from": "plugin.json",
+      "to": "sidecars/relay_board/main.mjs",
+      "kind": "manifest-convention",
+      "specifier": "sidecars/"
+    },
+    {
+      "from": "plugin.json",
+      "to": "sidecars/relay_board/package.json",
+      "kind": "manifest-convention",
+      "specifier": "sidecars/"
+    },
+    {
+      "from": "plugin.json",
+      "to": "sidecars/relay_board/sidecar.json",
+      "kind": "manifest-convention",
+      "specifier": "sidecars/"
     },
     {
       "from": "plugin.json",
@@ -668,10 +940,10 @@
       "specifier": "../src/dashboard-types.ts"
     },
     {
-      "from": "scripts/relay-hook.sh",
-      "to": "scripts/relay-hook.mjs",
-      "kind": "shell-ref",
-      "specifier": "relay-hook.mjs"
+      "from": "scripts/run-mcp.mjs",
+      "to": "src/mcp-server.ts",
+      "kind": "dynamic-import",
+      "specifier": "../src/mcp-server.ts"
     },
     {
       "from": "scripts/run-mcp.sh",
@@ -698,10 +970,28 @@
       "specifier": "../tests/pbt-harness.ts"
     },
     {
-      "from": "scripts/verify-quint.sh",
-      "to": "formal/quint/relay_swarm.qnt",
-      "kind": "shell-ref",
-      "specifier": "formal/quint/relay_swarm.qnt"
+      "from": "sidecars/relay_board/main.mjs",
+      "to": "src/artifact-store.ts",
+      "kind": "import",
+      "specifier": "../../src/artifact-store.ts"
+    },
+    {
+      "from": "sidecars/relay_board/main.mjs",
+      "to": "src/dashboard-server.ts",
+      "kind": "import",
+      "specifier": "../../src/dashboard-server.ts"
+    },
+    {
+      "from": "sidecars/relay_board/main.mjs",
+      "to": "src/dashboard.ts",
+      "kind": "import",
+      "specifier": "../../src/dashboard.ts"
+    },
+    {
+      "from": "sidecars/relay_board/sidecar.json",
+      "to": "sidecars/relay_board/main.mjs",
+      "kind": "manifest-ref",
+      "specifier": "main.mjs"
     },
     {
       "from": "src/artifact-store.ts",
@@ -714,6 +1004,12 @@
       "to": "src/types.ts",
       "kind": "import",
       "specifier": "./types.ts"
+    },
+    {
+      "from": "src/dashboard-server.ts",
+      "to": "src/artifact-store.ts",
+      "kind": "import",
+      "specifier": "./artifact-store.ts"
     },
     {
       "from": "src/dashboard-server.ts",
@@ -855,6 +1151,12 @@
     },
     {
       "from": "src/judge.ts",
+      "to": "src/evaluator.ts",
+      "kind": "import",
+      "specifier": "./evaluator.ts"
+    },
+    {
+      "from": "src/judge.ts",
       "to": "src/types.ts",
       "kind": "import",
       "specifier": "./types.ts"
@@ -882,12 +1184,6 @@
       "to": "src/dashboard-server.ts",
       "kind": "import",
       "specifier": "./dashboard-server.ts"
-    },
-    {
-      "from": "src/mcp-server.ts",
-      "to": "src/dashboard-types.ts",
-      "kind": "import",
-      "specifier": "./dashboard-types.ts"
     },
     {
       "from": "src/mcp-server.ts",
@@ -966,6 +1262,198 @@
       "to": "src/types.ts",
       "kind": "import",
       "specifier": "./types.ts"
+    },
+    {
+      "from": "tests/codex-hooks.test.ts",
+      "to": "scripts/codex-hook-core.mjs",
+      "kind": "url-ref",
+      "specifier": "../scripts/codex-hook-core.mjs"
+    },
+    {
+      "from": "tests/codex-hooks.test.ts",
+      "to": "src/mcp-server.ts",
+      "kind": "import",
+      "specifier": "../src/mcp-server.ts"
+    },
+    {
+      "from": "tests/codex-hooks.test.ts",
+      "to": "tests/pbt-harness.ts",
+      "kind": "import",
+      "specifier": "./pbt-harness.ts"
+    },
+    {
+      "from": "tests/codex-plugin.test.ts",
+      "to": "scripts/codex-mcp.mjs",
+      "kind": "url-ref",
+      "specifier": "../scripts/codex-mcp.mjs"
+    },
+    {
+      "from": "tests/codex-plugin.test.ts",
+      "to": "src/artifact-store.ts",
+      "kind": "import",
+      "specifier": "../src/artifact-store.ts"
+    },
+    {
+      "from": "tests/codex-plugin.test.ts",
+      "to": "src/evaluator.ts",
+      "kind": "import",
+      "specifier": "../src/evaluator.ts"
+    },
+    {
+      "from": "tests/codex-plugin.test.ts",
+      "to": "src/logger.ts",
+      "kind": "import",
+      "specifier": "../src/logger.ts"
+    },
+    {
+      "from": "tests/codex-plugin.test.ts",
+      "to": "src/mcp-server.ts",
+      "kind": "import",
+      "specifier": "../src/mcp-server.ts"
+    },
+    {
+      "from": "tests/codex-plugin.test.ts",
+      "to": "src/scheduler.ts",
+      "kind": "import",
+      "specifier": "../src/scheduler.ts"
+    },
+    {
+      "from": "tests/codex-plugin.test.ts",
+      "to": "tests/pbt-harness.ts",
+      "kind": "import",
+      "specifier": "./pbt-harness.ts"
+    },
+    {
+      "from": "tests/dashboard.test.ts",
+      "to": "src/bee-avatars.ts",
+      "kind": "import",
+      "specifier": "../src/bee-avatars.ts"
+    },
+    {
+      "from": "tests/dashboard.test.ts",
+      "to": "src/dashboard-server.ts",
+      "kind": "import",
+      "specifier": "../src/dashboard-server.ts"
+    },
+    {
+      "from": "tests/dashboard.test.ts",
+      "to": "src/dashboard-types.ts",
+      "kind": "import",
+      "specifier": "../src/dashboard-types.ts"
+    },
+    {
+      "from": "tests/dashboard.test.ts",
+      "to": "src/dashboard.ts",
+      "kind": "import",
+      "specifier": "../src/dashboard.ts"
+    },
+    {
+      "from": "tests/dashboard.test.ts",
+      "to": "tests/fixtures/dashboard-fixture.ts",
+      "kind": "import",
+      "specifier": "./fixtures/dashboard-fixture.ts"
+    },
+    {
+      "from": "tests/fixtures/dashboard-fixture.ts",
+      "to": "src/bee-avatars.ts",
+      "kind": "import",
+      "specifier": "../../src/bee-avatars.ts"
+    },
+    {
+      "from": "tests/fixtures/dashboard-fixture.ts",
+      "to": "src/dashboard-types.ts",
+      "kind": "import",
+      "specifier": "../../src/dashboard-types.ts"
+    },
+    {
+      "from": "tests/fixtures/dashboard-fixture.ts",
+      "to": "src/logger.ts",
+      "kind": "import",
+      "specifier": "../../src/logger.ts"
+    },
+    {
+      "from": "tests/fixtures/dashboard-fixture.ts",
+      "to": "src/types.ts",
+      "kind": "import",
+      "specifier": "../../src/types.ts"
+    },
+    {
+      "from": "tests/pbt-fast-check.test.ts",
+      "to": "scripts/build-agy-plugin.ts",
+      "kind": "import",
+      "specifier": "../scripts/build-agy-plugin.ts"
+    },
+    {
+      "from": "tests/pbt-fast-check.test.ts",
+      "to": "src/artifact-store.ts",
+      "kind": "import",
+      "specifier": "../src/artifact-store.ts"
+    },
+    {
+      "from": "tests/pbt-fast-check.test.ts",
+      "to": "src/dashboard-server.ts",
+      "kind": "import",
+      "specifier": "../src/dashboard-server.ts"
+    },
+    {
+      "from": "tests/pbt-fast-check.test.ts",
+      "to": "src/dashboard-types.ts",
+      "kind": "import",
+      "specifier": "../src/dashboard-types.ts"
+    },
+    {
+      "from": "tests/pbt-fast-check.test.ts",
+      "to": "src/dashboard.ts",
+      "kind": "import",
+      "specifier": "../src/dashboard.ts"
+    },
+    {
+      "from": "tests/pbt-fast-check.test.ts",
+      "to": "src/evaluator.ts",
+      "kind": "import",
+      "specifier": "../src/evaluator.ts"
+    },
+    {
+      "from": "tests/pbt-fast-check.test.ts",
+      "to": "src/index.ts",
+      "kind": "import",
+      "specifier": "../src/index.ts"
+    },
+    {
+      "from": "tests/pbt-fast-check.test.ts",
+      "to": "src/mcp-server.ts",
+      "kind": "import",
+      "specifier": "../src/mcp-server.ts"
+    },
+    {
+      "from": "tests/pbt-fast-check.test.ts",
+      "to": "tests/fixtures/dashboard-fixture.ts",
+      "kind": "import",
+      "specifier": "./fixtures/dashboard-fixture.ts"
+    },
+    {
+      "from": "tests/relay-swarm.test.ts",
+      "to": "src/evaluator.ts",
+      "kind": "import",
+      "specifier": "../src/evaluator.ts"
+    },
+    {
+      "from": "tests/relay-swarm.test.ts",
+      "to": "src/index.ts",
+      "kind": "import",
+      "specifier": "../src/index.ts"
+    },
+    {
+      "from": "tests/relay-swarm.test.ts",
+      "to": "src/mcp-server.ts",
+      "kind": "import",
+      "specifier": "../src/mcp-server.ts"
+    },
+    {
+      "from": "tests/relay-swarm.test.ts",
+      "to": "tests/pbt-harness.ts",
+      "kind": "import",
+      "specifier": "./pbt-harness.ts"
     }
   ],
   "brokenEdges": [],

@@ -27,7 +27,11 @@ function selectProfileAndMultiplier(
   if (totalWorkers <= 1) {
     return { profile: 'balanced', multiplier: PROFILE_MULTIPLIERS.balanced };
   }
-  const slot = (Math.abs(workerId) + Math.abs(legIndex)) % totalWorkers;
+  // Assign distinct slots across each wave of K workers so workerId 0..K-1 never collide,
+  // rotating the assignment cleanly on each subsequent wave.
+  const slot =
+    ((Math.abs(workerId) % totalWorkers) + Math.floor(Math.abs(legIndex) / totalWorkers)) %
+    totalWorkers;
   const normalized = slot / (totalWorkers - 1);
   const profileIdx = Math.min(
     PROFILE_ORDER.length - 1,
@@ -122,6 +126,7 @@ export function generateTarget(params: {
   totalWorkers: number;
   theoreticalOptimum?: number;
   baseAggressiveness?: number;
+  baselineKnown?: boolean;
 }): TargetAssignment {
   const {
     baselineScore,
@@ -130,7 +135,36 @@ export function generateTarget(params: {
     legIndex,
     totalWorkers,
     theoreticalOptimum,
+    baselineKnown = true,
   } = params;
+
+  if (!baselineKnown) {
+    const baseAgg = params.baseAggressiveness ?? 0.15;
+    if (!Number.isFinite(baseAgg) || baseAgg <= 0 || baseAgg >= 1) {
+      throw new Error(
+        `baseAggressiveness must be in (0, 1), got ${String(baseAgg)}`,
+      );
+    }
+    const { profile, multiplier } = selectProfileAndMultiplier(
+      workerId,
+      legIndex,
+      Math.max(1, totalWorkers),
+    );
+    const legDecay = 1 / (1 + Math.max(0, legIndex) * 0.05);
+    const aggressiveness = Math.min(0.9, Math.max(0.01, baseAgg * multiplier * legDecay));
+    return {
+      workerId,
+      legIndex,
+      baselineScore: Number.isFinite(baselineScore) ? baselineScore : Number.NaN,
+      targetScore: Number.NaN,
+      aggressiveness,
+      profile,
+      direction,
+      ...(theoreticalOptimum !== undefined ? { theoreticalOptimum } : {}),
+      baselineKnown: false,
+      rationale: 'Cold-start exploration (no verified baseline score yet)',
+    };
+  }
 
   if (!Number.isFinite(baselineScore)) {
     throw new Error(`baselineScore must be finite, got ${String(baselineScore)}`);

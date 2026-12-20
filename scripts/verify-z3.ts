@@ -1,5 +1,11 @@
 import { init, killThreads, type Bool, type Context } from 'z3-solver';
 
+if (typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined') {
+  console.warn(
+    'WARNING: Running verify-z3.ts under Bun is unsupported due to upstream worker_threads Emscripten assertions in z3-solver@5.5.0. Run with Node.js: `node ./scripts/verify-z3.ts`.',
+  );
+}
+
 interface TheoremResult {
   name: string;
   status: 'PROVEN' | 'COUNTEREXAMPLE' | 'UNKNOWN';

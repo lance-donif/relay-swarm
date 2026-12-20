@@ -34,6 +34,7 @@ export const DEFAULT_CONFIG: RelaySwarmConfig = {
   targetAggressiveness: 0.15,
   judge: { ...DEFAULT_JUDGE_CONFIG },
   dataDir: '.relay-swarm',
+  isolateEnv: true,
 };
 
 function mergeConfig(
@@ -48,7 +49,7 @@ function mergeConfig(
       : [...base.artifactPaths],
     judge: {
       ...base.judge,
-      ...(patch.judge ?? {}),
+      ...patch.judge,
     },
   };
 
@@ -206,6 +207,34 @@ export function validateConfig(config: RelaySwarmConfig): void {
     errors.push(`seed must be a finite integer if provided, got ${String(config.seed)}`);
   }
 
+  if (config.mode !== undefined && config.mode !== 'relay' && config.mode !== 'fleet') {
+    errors.push(`mode must be 'relay' or 'fleet' if provided, got ${String(config.mode)}`);
+  }
+
+  if (
+    config.evalHarnessDir !== undefined &&
+    (typeof config.evalHarnessDir !== 'string' || config.evalHarnessDir.trim() === '')
+  ) {
+    errors.push('evalHarnessDir must be a non-empty string if provided');
+  }
+
+  if (config.isolateEnv !== undefined && typeof config.isolateEnv !== 'boolean') {
+    errors.push('isolateEnv must be a boolean if provided');
+  }
+
+  if (config.verifySeed !== undefined && typeof config.verifySeed !== 'boolean') {
+    errors.push('verifySeed must be a boolean if provided');
+  }
+
+  if (
+    config.pruneKeepCount !== undefined &&
+    (!Number.isInteger(config.pruneKeepCount) || config.pruneKeepCount < 1)
+  ) {
+    errors.push(
+      `pruneKeepCount must be an integer >= 1 if provided, got ${String(config.pruneKeepCount)}`,
+    );
+  }
+
   if (!config.judge || typeof config.judge !== 'object') {
     errors.push('judge configuration must be an object');
   } else {
@@ -246,6 +275,43 @@ export function validateConfig(config: RelaySwarmConfig): void {
       errors.push(
         `judge.microTuneRatioThreshold must be a finite number in [0, 1], got ${String(config.judge.microTuneRatioThreshold)}`,
       );
+    }
+    if (
+      config.judge.backend !== undefined &&
+      config.judge.backend !== 'heuristic' &&
+      config.judge.backend !== 'cli'
+    ) {
+      errors.push(
+        `judge.backend must be 'heuristic' or 'cli' if provided, got ${String(config.judge.backend)}`,
+      );
+    }
+    if (
+      config.judge.cliCommand !== undefined &&
+      (typeof config.judge.cliCommand !== 'string' || config.judge.cliCommand.trim() === '')
+    ) {
+      errors.push('judge.cliCommand must be a non-empty string if provided');
+    }
+    if (
+      config.judge.cliArgs !== undefined &&
+      (!Array.isArray(config.judge.cliArgs) || config.judge.cliArgs.some((a) => typeof a !== 'string'))
+    ) {
+      errors.push('judge.cliArgs must be an array of strings if provided');
+    }
+    if (
+      config.judge.cliTimeoutMs !== undefined &&
+      (typeof config.judge.cliTimeoutMs !== 'number' ||
+        !Number.isFinite(config.judge.cliTimeoutMs) ||
+        config.judge.cliTimeoutMs <= 0)
+    ) {
+      errors.push(
+        `judge.cliTimeoutMs must be a finite positive number if provided, got ${String(config.judge.cliTimeoutMs)}`,
+      );
+    }
+    if (
+      config.judge.relativeEpsilon !== undefined &&
+      typeof config.judge.relativeEpsilon !== 'boolean'
+    ) {
+      errors.push('judge.relativeEpsilon must be a boolean if provided');
     }
   }
 

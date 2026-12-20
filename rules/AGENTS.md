@@ -1,10 +1,3 @@
----
-trigger: model_decision
-description: >-
-  Enforce clean-artifact read-only isolation, allow_peer_chat: false defaults,
-  isolated evaluation commands, and clean-wipe discipline for relay-swarm runs.
----
-
 # Relay Swarm Isolation Rule
 
 Apply these invariants whenever initializing, configuring, running, or judging a `relay-swarm` optimization run.

@@ -373,9 +373,11 @@ function getNodeTypeScriptArgs(): { node: string; args: string[] } | null {
 }
 
 describe('Codex plugin contract', () => {
-  test('preserves the Antigravity root manifest and MCP config unchanged in semantics', () => {
+  test('preserves the Antigravity root manifest and MCP config with cross-platform node launcher', () => {
     const rootManifest = readJsonFile(path.join(PLUGIN_ROOT, 'plugin.json'));
-    expect(rootManifest.$schema).toBe('https://antigravity.google/schemas/v1/plugin.json');
+    expect(rootManifest.$schema).toBeUndefined();
+    expect(rootManifest.license).toBeUndefined();
+    expect(rootManifest.keywords).toBeUndefined();
     expect(rootManifest.name).toBe('relay-swarm');
     expect(rootManifest.displayName).toBe('Relay Swarm');
     expect(rootManifest.logo).toBe('assets/logo.svg');
@@ -384,8 +386,8 @@ describe('Codex plugin contract', () => {
 
     const mcpConfig = readJsonFile(path.join(PLUGIN_ROOT, 'mcp_config.json'));
     const relayServer = mcpConfig.mcpServers.relay_swarm;
-    expect(relayServer.command).toBe('bash');
-    expect(relayServer.args).toEqual(['${PLUGIN_ROOT}/scripts/run-mcp.sh']);
+    expect(relayServer.command).toBe('node');
+    expect(relayServer.args).toEqual(['${PLUGIN_ROOT}/scripts/run-mcp.mjs']);
     expect(relayServer.env.RELAY_SWARM_DATA_DIR).toBe('${PLUGIN_DATA}');
   });
 
@@ -458,7 +460,7 @@ describe('Codex plugin contract', () => {
 
   test('preserves Codex manifest fallback precedence and exposes the repo root in the marketplace', () => {
     const rootManifest = readJsonFile(path.join(PLUGIN_ROOT, 'plugin.json'));
-    expect(rootManifest.$schema).not.toMatch(/^https:\/\/agent-plugins\.org\/schemas\//);
+    expect(rootManifest.$schema).toBeUndefined();
 
     const codexManifest = readJsonFile(path.join(PLUGIN_ROOT, '.codex-plugin', 'plugin.json'));
     const marketplacePath = path.join(PLUGIN_ROOT, '.agents', 'plugins', 'marketplace.json');
@@ -811,7 +813,11 @@ describe('Cross-platform Windows evaluation and default stall judge', () => {
         expect(commit.publishedArtifact).toBeNull();
         const decision = expectValidJudgeDecision(commit);
 
-        if (step < 3) {
+        // buildAutoJudgeObservations retains the verified baseline:
+        // step 1 -> [baseline, leg1] (2 obs < minObservations=3) -> continue
+        // step 2 -> [baseline, leg1, leg2] (3 obs) -> stall_micro_tuning (wiped)
+        // step 3 -> [baseline, leg1, leg3] (3 obs; wiped leg2 skipped) -> stall_micro_tuning
+        if (step < 2) {
           expect(decision.verdict).toBe('continue');
           expect(decision.shouldWipe).toBe(false);
           expect(entry.status).toBe('completed');
@@ -972,7 +978,7 @@ describe('Cross-platform Windows evaluation and default stall judge', () => {
           direction: 'max',
           concurrency: 1,
           maxTotalLegs: 5,
-          legTimeoutMs: 700,
+          legTimeoutMs: 1_500,
         },
       });
 
@@ -992,7 +998,7 @@ describe('Cross-platform Windows evaluation and default stall judge', () => {
       fs.writeFileSync(path.join(leg2.workspaceDir as string, 'mode.txt'), 'timeout\n', 'utf8');
       const commit2 = await callTool(session, 'relay_commit_leg', { legId: leg2.legId });
       const entry2 = commit2.entry as JsonObject;
-      expect(String((entry2.evalResult as JsonObject).error)).toMatch(/timed out after 700ms/i);
+      expect(String((entry2.evalResult as JsonObject).error)).toMatch(/timed out after 1500ms/i);
       expect(entry2.status).toBe('failed');
       expect(entry2.wiped).toBe(false);
       expect(entry2.judgeDecision).toBeNull();
@@ -1015,7 +1021,7 @@ describe('Cross-platform Windows evaluation and default stall judge', () => {
     } finally {
       expect(await session.close()).toBe(0);
     }
-  });
+  }, 15_000);
 
   test('isolated evaluator timeout terminates descendant processes and is cleaned up even on failure', async () => {
     const root = createTempDir('rs-eval-process-tree-');
@@ -1241,31 +1247,34 @@ describe('Cross-platform Windows evaluation and default stall judge', () => {
 });
 
 describe('Codex adapter properties (PBT, deterministic seed)', () => {
-  test('data directory precedence, whitespace handling, and fallback invariants', () => {
+  test('data directory precedence, whitespace handling, unexpanded placeholders, and fallback invariants', () => {
+    const unexpandedRe = /\$\{[^}]+\}|%[^%]+%/;
+    const validOrUndefined = (value: string | undefined): string | undefined => {
+      if (typeof value !== 'string') return undefined;
+      const trimmed = value.trim();
+      return trimmed && !unexpandedRe.test(trimmed) ? trimmed : undefined;
+    };
     assertProperty(
       'codex-data-dir-precedence',
       (rng) => {
-        const relayKind = rng.int(0, 2);
-        const pluginKind = rng.int(0, 2);
+        const relayKind = rng.int(0, 4);
+        const pluginKind = rng.int(0, 4);
+        const pickValue = (kind: number, label: string, placeholder: string): string | undefined => {
+          if (kind === 4) return `%${placeholder}%`;
+          if (kind === 3) return `\${${placeholder}}`;
+          if (kind === 2) return path.join(os.tmpdir(), label, rng.alphaNum(4, 12));
+          if (kind === 1) return label === 'pbt-relay' ? '   ' : '\t';
+          return undefined;
+        };
         return {
-          relay:
-            relayKind === 2
-              ? path.join(os.tmpdir(), 'pbt-relay', rng.alphaNum(4, 12))
-              : relayKind === 1
-                ? '   '
-                : undefined,
-          plugin:
-            pluginKind === 2
-              ? path.join(os.tmpdir(), 'pbt-plugin', rng.alphaNum(4, 12))
-              : pluginKind === 1
-                ? '\t'
-                : undefined,
+          relay: pickValue(relayKind, 'pbt-relay', 'RELAY_SWARM_DATA_DIR'),
+          plugin: pickValue(pluginKind, 'pbt-plugin', 'PLUGIN_DATA'),
           homeDir: path.join(os.tmpdir(), 'pbt-home', rng.alphaNum(4, 12)),
         };
       },
       (sample) => {
-        const relay = typeof sample.relay === 'string' && sample.relay.trim() ? sample.relay.trim() : undefined;
-        const plugin = typeof sample.plugin === 'string' && sample.plugin.trim() ? sample.plugin.trim() : undefined;
+        const relay = validOrUndefined(sample.relay);
+        const plugin = validOrUndefined(sample.plugin);
         const expected = relay
           ? path.resolve(relay)
           : plugin

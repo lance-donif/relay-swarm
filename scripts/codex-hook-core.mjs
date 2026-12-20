@@ -83,24 +83,47 @@ function matchesGenericRelaySnapshotPattern(targetPath) {
   return false;
 }
 
-export function isProtectedPath(targetPath, dataDir) {
+const UNEXPANDED_VAR_RE = /\$\{[^}]+\}|%[^%]+%/;
+
+function readConfiguredEvalHarnessDir(dataDir) {
+  const configPath = path.join(path.resolve(dataDir), 'config.json');
+  try {
+    const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    if (parsed && typeof parsed === 'object' && typeof parsed.evalHarnessDir === 'string') {
+      const trimmed = parsed.evalHarnessDir.trim();
+      if (trimmed.length > 0 && !UNEXPANDED_VAR_RE.test(trimmed)) {
+        return path.resolve(dataDir, trimmed);
+      }
+    }
+  } catch {
+    // Missing or unreadable config.json means no harness directory is configured.
+  }
+  return null;
+}
+
+export function isProtectedPath(targetPath, dataDir, evalHarnessDir = null) {
   if (typeof targetPath !== 'string' || targetPath.trim().length === 0) return false;
   if (targetPath.includes('\0')) return false;
   let resolved;
-  let storeRoot;
+  const protectedRoots = [];
   try {
     resolved = path.resolve(targetPath);
-    storeRoot = path.join(path.resolve(dataDir), 'store');
+    protectedRoots.push(path.join(path.resolve(dataDir), 'store'));
+    if (typeof evalHarnessDir === 'string' && evalHarnessDir.trim().length > 0) {
+      protectedRoots.push(path.resolve(evalHarnessDir));
+    }
   } catch {
     return false;
   }
-  if (isPathInside(storeRoot, resolved)) return true;
-  try {
-    const canonicalStore = canonicalizeExistingPrefix(storeRoot);
-    const canonicalTarget = canonicalizeExistingPrefix(resolved);
-    if (isPathInside(canonicalStore, canonicalTarget)) return true;
-  } catch {
-    // Fall through to lexical/generic checks.
+  for (const root of protectedRoots) {
+    if (isPathInside(root, resolved)) return true;
+    try {
+      const canonicalRoot = canonicalizeExistingPrefix(root);
+      const canonicalTarget = canonicalizeExistingPrefix(resolved);
+      if (isPathInside(canonicalRoot, canonicalTarget)) return true;
+    } catch {
+      // Fall through to lexical/generic checks.
+    }
   }
   return matchesGenericRelaySnapshotPattern(resolved);
 }
@@ -301,7 +324,7 @@ function positionalArgs(tokens) {
 
 function pushIfProtected(candidate, state, out) {
   const resolved = resolvePathToken(candidate, state.cwd, state.env);
-  if (resolved && isProtectedPath(resolved, state.dataDir)) {
+  if (resolved && isProtectedPath(resolved, state.dataDir, state.evalHarnessDir ?? null)) {
     out.push(resolved);
     return true;
   }
@@ -537,7 +560,8 @@ export function evaluatePreToolUse(payload, options = {}) {
   const cwd = typeof payload.cwd === 'string' && payload.cwd.trim()
     ? path.resolve(payload.cwd)
     : process.cwd();
-  const state = { cwd, env, dataDir };
+  const evalHarnessDir = readConfiguredEvalHarnessDir(dataDir);
+  const state = { cwd, env, dataDir, evalHarnessDir };
 
   if (
     toolInput === null ||
@@ -619,7 +643,7 @@ export function evaluatePreToolUse(payload, options = {}) {
     const candidates = extractPathFields(toolInput);
     for (const candidate of candidates) {
       const resolved = resolvePathToken(candidate, cwd, env);
-      if (resolved && isProtectedPath(resolved, dataDir)) {
+      if (resolved && isProtectedPath(resolved, dataDir, evalHarnessDir)) {
         return {
           output: {
             hookSpecificOutput: {
@@ -687,14 +711,27 @@ function readActiveMarker(statePath) {
   }
 }
 
-export function readActiveLegState(dataDir) {
+export function readActiveLegState(dataDir, callerConversationId) {
   const legs = [];
   const warnings = [];
+  const normalizedCaller =
+    typeof callerConversationId === 'string' && callerConversationId.trim().length > 0
+      ? callerConversationId.trim()
+      : '';
   try {
     for (const name of fs.readdirSync(dataDir)) {
       if (name !== ACTIVE_LEG_STATE_FILENAME && !/^active-legs\.[0-9a-f-]{36}\.json$/.test(name)) continue;
       const marker = readActiveMarker(path.join(dataDir, name));
-      legs.push(...marker.legs);
+      for (const leg of marker.legs) {
+        const owner =
+          typeof leg.ownerConversationId === 'string' && leg.ownerConversationId.trim().length > 0
+            ? leg.ownerConversationId.trim()
+            : '';
+        if (owner && normalizedCaller && owner !== normalizedCaller) {
+          continue;
+        }
+        legs.push(leg);
+      }
       warnings.push(...marker.warnings);
     }
   } catch (err) {
@@ -716,7 +753,11 @@ export function evaluateStop(payload, options = {}) {
   if (fs.existsSync(path.join(dataDir, STOP_FLAG_FILENAME))) {
     return { output: {}, warnings: [] };
   }
-  const state = readActiveLegState(dataDir);
+  const rawCaller =
+    payload.conversationId ?? payload.conversation_id ?? payload.session_id ?? payload.sessionId;
+  const callerConversationId =
+    typeof rawCaller === 'string' && rawCaller.trim().length > 0 ? rawCaller.trim() : undefined;
+  const state = readActiveLegState(dataDir, callerConversationId);
   if (state.active) {
     return {
       output: { decision: 'block', reason: ACTIVE_LEG_STOP_REASON },

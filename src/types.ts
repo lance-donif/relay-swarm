@@ -10,6 +10,16 @@ export interface JudgeConfig {
   minImprovementEpsilon: number;
   /** Fraction of non-structural edits in the window triggering stall_micro_tuning when stagnant. */
   microTuneRatioThreshold: number;
+  /** Optional judge backend ('heuristic' default, or 'cli' via createCliJudgeBackend). */
+  backend?: 'heuristic' | 'cli';
+  /** Optional CLI executable when backend === 'cli' (default 'agy'). */
+  cliCommand?: string;
+  /** Optional CLI arguments when backend === 'cli'. */
+  cliArgs?: string[];
+  /** Optional CLI timeout in ms when backend === 'cli'. */
+  cliTimeoutMs?: number;
+  /** Scale minImprovementEpsilon by max(1, |referenceScore|) when true. */
+  relativeEpsilon?: boolean;
 }
 
 export interface RelaySwarmConfig {
@@ -31,6 +41,16 @@ export interface RelaySwarmConfig {
   judge: JudgeConfig;
   dataDir: string;
   seed?: number;
+  /** 'relay' (default) inherits/backtracks best snapshots; 'fleet' forks independently from the initial seed. */
+  mode?: 'relay' | 'fleet';
+  /** Optional read-only evaluation harness directory verified via SHA-256 before/after eval. */
+  evalHarnessDir?: string;
+  /** When true, strip credential/token environment variables before running evalCommand. */
+  isolateEnv?: boolean;
+  /** When true, verify seedDir by executing evalCommand during relay_init. */
+  verifySeed?: boolean;
+  /** Optional explicit snapshot retention count passed to pruneOldSnapshots after promotion. */
+  pruneKeepCount?: number;
 }
 
 export interface ArtifactSnapshot {
@@ -95,6 +115,7 @@ export interface TargetAssignment {
   profile: TargetProfile;
   direction: OptimizationDirection;
   theoreticalOptimum?: number;
+  baselineKnown?: boolean;
   rationale: string;
 }
 
@@ -102,11 +123,14 @@ export interface LegLogEntry {
   legId: string;
   legIndex: number;
   workerId: number;
+  ownerConversationId?: string;
+  workerConversationId?: string;
   parentArtifactId: string | null;
   publishedArtifactId: string | null;
   backtracked: boolean;
   peerChatEnabled: boolean;
   diffSummary?: string;
+  rationale?: string;
   target: TargetAssignment;
   evalResult: EvalResult | null;
   judgeDecision: JudgeDecision | null;

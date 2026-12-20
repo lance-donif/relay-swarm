@@ -8,23 +8,28 @@
     "mcp": "bun run src/mcp-server.ts",
     "typecheck": "tsrs --noEmit",
     "typecheck:fast": "tsrs --noEmit --fast",
+    "lint": "oxlint --config .oxlintrc.json src tests scripts",
+    "lint:strict": "oxlint --config .oxlintrc.json --deny-warnings src tests scripts",
+    "build:agy": "bun run ./scripts/build-agy-plugin.ts",
     "verify:dynamic": "bun run ./scripts/verify-dynamic.ts",
-    "verify:quint": "bash ./scripts/verify-quint.sh",
+    "verify:quint": "bun run ./scripts/verify-quint.ts",
     "verify:z3": "node ./scripts/verify-z3.ts",
     "verify:lemmascript": "bun run ./scripts/verify-lemmascript.ts",
     "verify:reachability": "bun run ./scripts/check-reachability.ts --strict",
     "verify:reachability:update": "bun run ./scripts/check-reachability.ts --strict --out docs/reachability-graph.json",
-    "verify:formal": "npm run verify:quint && npm run verify:z3 && npm run verify:lemmascript"
+    "verify:formal": "bun run ./scripts/verify-formal.ts"
   },
   "engines": {
     "bun": ">=1.0.0",
-    "node": ">=18.0.0"
+    "node": ">=22.6.0"
   },
   "devDependencies": {
     "@informalsystems/quint": "^0.35.0",
     "@types/bun": "^1.5.0",
     "@types/node": "^26.6.12",
+    "fast-check": "^5.0.1",
     "lemmascript": "^0.6.23",
+    "oxlint": "^1.98.0",
     "tsrs": "7.1.0",
     "z3-solver": "^5.5.0"
   }

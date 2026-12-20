@@ -44,7 +44,21 @@ interface CheckResult {
 }
 
 const passed: CheckResult[] = [];
+const skipped: Array<{ suite: string; name: string; reason: string }> = [];
 const failed: Array<{ suite: string; name: string; error: string }> = [];
+
+class SkipCheckError extends Error {
+  constructor(reason: string) {
+    super(reason);
+    this.name = 'SkipCheckError';
+  }
+}
+
+function writeEvalScript(dir: string, filename: string, code: string): string {
+  const scriptPath = path.join(dir, filename);
+  fs.writeFileSync(scriptPath, code, 'utf8');
+  return `"${process.execPath}" "${scriptPath}"`;
+}
 
 function makeWritableForCleanup(targetPath: string): void {
   let stat: fs.Stats;
@@ -103,6 +117,11 @@ async function runCheck(
     passed.push({ suite, name, durationMs });
     console.log(`  PASS [${suite}] ${name} (${durationMs}ms)`);
   } catch (err) {
+    if (err instanceof SkipCheckError) {
+      skipped.push({ suite, name, reason: err.message });
+      console.log(`  SKIP [${suite}] ${name}: ${err.message}`);
+      return;
+    }
     const msg = err instanceof Error ? err.message : String(err);
     failed.push({ suite, name, error: msg });
     console.error(`  FAIL [${suite}] ${name}: ${msg}`);
@@ -445,7 +464,11 @@ async function suite3Evaluator(): Promise<void> {
       fs.writeFileSync(path.join(ws, 'main.txt'), 'ok\n');
 
       const res = await runIsolatedEval({
-        evalCommand: 'echo "SCORE=999"; exit 7',
+        evalCommand: writeEvalScript(
+          tmp,
+          'eval-nonzero.mjs',
+          "console.log('SCORE=999'); process.exit(7);\n",
+        ),
         workspaceDir: ws,
         artifactPaths: ['main.txt'],
         timeoutMs: 5000,
@@ -460,6 +483,7 @@ async function suite3Evaluator(): Promise<void> {
 
   await runCheck('Evaluator', 'grandchild process killed on timeout < 1500ms (Bug #3)', async () => {
     const tmp = makeTempDir('eval-timeout');
+    const grandchildPidPath = path.join(tmp, 'grandchild.pid');
     try {
       const ws = path.join(tmp, 'ws');
       fs.mkdirSync(ws, { recursive: true });
@@ -467,7 +491,17 @@ async function suite3Evaluator(): Promise<void> {
 
       const t0 = Date.now();
       const res = await runIsolatedEval({
-        evalCommand: 'sh -c "sleep 30" & sleep 30',
+        evalCommand: writeEvalScript(
+          tmp,
+          'eval-timeout.mjs',
+          [
+            "import fs from 'node:fs';",
+            "import { spawn } from 'node:child_process';",
+            "const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });",
+            `if (child.pid) fs.writeFileSync(${JSON.stringify(grandchildPidPath)}, String(child.pid), 'utf8');`,
+            'setTimeout(() => {}, 30000);',
+          ].join('\n'),
+        ),
         workspaceDir: ws,
         artifactPaths: ['main.txt'],
         timeoutMs: 250,
@@ -477,18 +511,36 @@ async function suite3Evaluator(): Promise<void> {
       assert.ok(Number.isNaN(res.score), 'Expected NaN score on timeout');
       assert.ok(res.error && /timed out/i.test(res.error), `Expected timeout error, got ${res.error}`);
     } finally {
+      try {
+        if (fs.existsSync(grandchildPidPath)) {
+          const pid = Number(fs.readFileSync(grandchildPidPath, 'utf8').trim());
+          if (Number.isInteger(pid) && pid > 0) {
+            process.kill(pid);
+          }
+        }
+      } catch {
+        // Grandchild already terminated (expected).
+      }
       cleanupTempDir(tmp);
     }
   });
 
-  await runCheck('Evaluator', 'symlink escape and harness tampering detected', async () => {
-    const tmp = makeTempDir('eval-tamper');
+  await runCheck('Evaluator', 'symlink escape detected', async () => {
+    const tmp = makeTempDir('eval-symlink');
     try {
       const ws = path.join(tmp, 'ws');
       const secret = path.join(tmp, 'secret.txt');
       fs.mkdirSync(ws, { recursive: true });
       fs.writeFileSync(secret, 'classified');
-      fs.symlinkSync(secret, path.join(ws, 'leak.txt'));
+      try {
+        fs.symlinkSync(secret, path.join(ws, 'leak.txt'));
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES')) {
+          throw new SkipCheckError(`Windows symlink privilege unavailable (${code})`);
+        }
+        throw err;
+      }
 
       const symlinkRes = await runIsolatedEval({
         evalCommand: 'echo SCORE=100',
@@ -498,7 +550,14 @@ async function suite3Evaluator(): Promise<void> {
       });
       assert.equal(symlinkRes.tampered, true, 'Expected symlink escape to set tampered: true');
       assert.ok(Number.isNaN(symlinkRes.score), 'Expected NaN score on symlink escape');
+    } finally {
+      cleanupTempDir(tmp);
+    }
+  });
 
+  await runCheck('Evaluator', 'harness tampering detected', async () => {
+    const tmp = makeTempDir('eval-harness-tamper');
+    try {
       const ws2 = path.join(tmp, 'ws2');
       const harness = path.join(tmp, 'harness');
       fs.mkdirSync(ws2, { recursive: true });
@@ -507,7 +566,16 @@ async function suite3Evaluator(): Promise<void> {
       fs.writeFileSync(path.join(harness, 'check.txt'), 'original\n');
 
       const tamperRes = await runIsolatedEval({
-        evalCommand: 'chmod u+w check.txt && echo tampered > check.txt && echo SCORE=999',
+        evalCommand: writeEvalScript(
+          tmp,
+          'eval-tamper.mjs',
+          [
+            "import fs from 'node:fs';",
+            "try { fs.chmodSync('check.txt', 0o600); } catch {}",
+            "fs.writeFileSync('check.txt', 'tampered\\n', 'utf8');",
+            "console.log('SCORE=999');",
+          ].join('\n'),
+        ),
         workspaceDir: ws2,
         artifactPaths: ['main.txt'],
         evalHarnessDir: harness,
@@ -545,10 +613,19 @@ async function suite4Scheduler(): Promise<void> {
 
       // 1. Wiped leg via judge_wipe
       const evalMarker = path.join(tmp, 'eval-ran.flag');
+      const markerEvalCmd = writeEvalScript(
+        tmp,
+        'eval-marker.mjs',
+        [
+          "import fs from 'node:fs';",
+          `fs.writeFileSync(${JSON.stringify(evalMarker)}, '1', 'utf8');`,
+          "console.log('SCORE=9999');",
+        ].join('\n'),
+      );
       const scheduler1 = new RelaySwarmScheduler(
         {
           dataDir,
-          evalCommand: `touch "${evalMarker}" && echo SCORE=9999`,
+          evalCommand: markerEvalCmd,
           artifactPaths: ['code.txt'],
           direction: 'max',
           concurrency: 1,
@@ -587,7 +664,7 @@ async function suite4Scheduler(): Promise<void> {
       const scheduler2 = new RelaySwarmScheduler(
         {
           dataDir,
-          evalCommand: `touch "${evalMarker}" && echo SCORE=9999`,
+          evalCommand: markerEvalCmd,
           artifactPaths: ['code.txt'],
           direction: 'max',
           concurrency: 1,
@@ -616,7 +693,7 @@ async function suite4Scheduler(): Promise<void> {
       const scheduler3 = new RelaySwarmScheduler(
         {
           dataDir,
-          evalCommand: `touch "${evalMarker}" && echo SCORE=9999`,
+          evalCommand: markerEvalCmd,
           artifactPaths: ['code.txt'],
           direction: 'max',
           concurrency: 1,
@@ -744,10 +821,11 @@ class McpClient {
   public readonly allStdoutLines: string[] = [];
 
   constructor(dataDir: string) {
-    this.proc = spawn('bash', [path.join(PLUGIN_ROOT, 'scripts/run-mcp.sh')], {
+    this.proc = spawn(process.execPath, [path.join(PLUGIN_ROOT, 'src', 'mcp-server.ts')], {
       cwd: PLUGIN_ROOT,
       env: { ...process.env, RELAY_SWARM_DATA_DIR: dataDir },
       stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
     });
     this.proc.stdout.setEncoding('utf8');
     this.proc.stdout.on('data', (chunk: string) => {
@@ -825,7 +903,11 @@ class McpClient {
     await new Promise<void>((resolve) => {
       const timer = setTimeout(() => {
         try {
-          this.proc.kill('SIGKILL');
+          if (process.platform === 'win32') {
+            this.proc.kill();
+          } else {
+            this.proc.kill('SIGKILL');
+          }
         } catch {
           // Ignore kill failures.
         }
@@ -1143,7 +1225,7 @@ async function suite7Rounds1To8(): Promise<void> {
       assert.equal(fs.readFileSync(envPath, 'utf8'), 'ok-env-99');
 
       const stagnant = makeObservations(3, 10);
-      const missingRes = await createCliJudgeBackend({ command: '/nonexistent/relay-judge' }).evaluate(
+      const missingRes = await createCliJudgeBackend({ command: path.join(tmp, 'nonexistent-relay-judge') }).evaluate(
         stagnant,
         DEFAULT_JUDGE_CONFIG,
         'max',
@@ -1314,7 +1396,7 @@ async function main(): Promise<void> {
 
   const totalDurationMs = Date.now() - START_MS;
   console.log(
-    `\nSummary: ${passed.length} passed, ${failed.length} failed, duration=${totalDurationMs}ms, seed=${SEED} (0x${SEED.toString(16)})`,
+    `\nSummary: ${passed.length} passed, ${skipped.length} skipped, ${failed.length} failed, duration=${totalDurationMs}ms, seed=${SEED} (0x${SEED.toString(16)})`,
   );
   if (failed.length > 0) {
     process.exitCode = 1;

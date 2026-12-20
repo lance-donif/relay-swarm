@@ -50,6 +50,39 @@ interface GeminiExtensionManifest {
   settings?: GeminiSetting[];
 }
 
+function resolveBashExecutable(): string {
+  if (process.platform !== 'win32') return 'bash';
+  const roots = new Set<string>();
+  const addRoot = (candidate: string | undefined): void => {
+    if (candidate) roots.add(path.resolve(candidate));
+  };
+  const git = Bun.which('git');
+  if (git) {
+    const gitDir = path.dirname(git);
+    addRoot(path.basename(gitDir).toLowerCase() === 'cmd' ? path.dirname(gitDir) : gitDir);
+  }
+  for (const root of [process.env.ProgramFiles, process.env['ProgramFiles(x86)']]) {
+    addRoot(root && path.join(root, 'Git'));
+  }
+  if (process.env.LOCALAPPDATA) {
+    addRoot(path.join(process.env.LOCALAPPDATA, 'Programs', 'Git'));
+  }
+  for (const root of roots) {
+    for (const rel of ['bin/bash.exe', 'usr/bin/bash.exe']) {
+      const exe = path.join(root, rel);
+      if (!fs.existsSync(exe)) continue;
+      const probe = Bun.spawnSync(
+        [exe, '--noprofile', '--norc', '-c', '[[ -n $BASH_VERSION && $OSTYPE == msys* ]] && echo GIT_BASH_OK'],
+        { timeout: 10_000 },
+      );
+      if (probe.success && probe.stdout.toString().includes('GIT_BASH_OK')) {
+        return exe;
+      }
+    }
+  }
+  throw new Error('No runtime-verified Git for Windows Bash found (avoiding System32\\bash.exe WSL stub).');
+}
+
 function resolveGeminiTemplate(raw: string, extRoot: string): string {
   return raw
     .replaceAll('${extensionPath}', extRoot)
@@ -205,17 +238,33 @@ describe('Gemini CLI Extension (relay-swarm)', () => {
         },
       ];
 
+      const rawCommand = String(server?.command ?? 'bash');
+      const command = rawCommand === 'bash' ? resolveBashExecutable() : rawCommand;
+      const childEnv: Record<string, string | undefined> = {
+        ...process.env,
+        RELAY_SWARM_DATA_DIR: tmpDataDir,
+      };
+      if (process.platform === 'win32' && rawCommand === 'bash') {
+        const bashDir = path.dirname(command);
+        const gitRoot = path.basename(bashDir).toLowerCase() === 'bin' &&
+          path.basename(path.dirname(bashDir)).toLowerCase() === 'usr'
+          ? path.dirname(path.dirname(bashDir))
+          : path.dirname(bashDir);
+        const gitBins = [path.join(gitRoot, 'usr', 'bin'), path.join(gitRoot, 'bin')].filter((dir) =>
+          fs.existsSync(dir),
+        );
+        const currentPath = childEnv.PATH ?? childEnv.Path ?? '';
+        delete childEnv.Path;
+        childEnv.PATH = [...gitBins, currentPath].filter(Boolean).join(path.delimiter);
+      }
       const { exitCode, stdout, stderr } = await new Promise<{
         exitCode: number | null;
         stdout: string;
         stderr: string;
       }>((resolve, reject) => {
-        const child = spawn(String(server?.command ?? 'bash'), [resolvedScript], {
+        const child = spawn(command, [resolvedScript], {
           cwd: resolvedCwd,
-          env: {
-            ...process.env,
-            RELAY_SWARM_DATA_DIR: tmpDataDir,
-          },
+          env: childEnv,
           stdio: ['pipe', 'pipe', 'pipe'],
         });
 
