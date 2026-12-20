@@ -146,23 +146,55 @@ function hasPersistedState(dataDir) {
   );
 }
 
+export function buildHealthzPayload(tracker, fallbackDataDir) {
+  tracker.refreshIfChanged();
+  const activeDataDir = tracker.getActiveDataDir() ?? fallbackDataDir;
+  return {
+    ok: true,
+    dataDirBasename: basename(activeDataDir),
+    hasData: hasPersistedState(activeDataDir),
+    etag: tracker.getEtag(),
+    redirected: tracker.isRedirected(),
+  };
+}
+
 export async function startRelayBoardSidecar() {
   const { SidecarApp, Response } = await import('sidecar_sdk');
-  const dataDir = resolveRelayDataDir(process.env, homedir());
-  console.log(`[relay_board] data dir: ${dataDir}`);
+  const defaultDataDir = resolveRelayDataDir(process.env, homedir());
+  console.log(`[relay_board] data dir: ${defaultDataDir}`);
 
   const tracker = createDashboardStateTracker({
-    dataDir,
+    dataDir: defaultDataDir,
     isLive: true,
     connected: true,
     watchIntervalMs: DEFAULT_POLL_INTERVAL_MS,
     coordinatorConversationId: resolveCoordinatorConversationId(process.env),
   });
+  let lastLoggedActiveDir = tracker.getActiveDataDir() ?? defaultDataDir;
+  if (tracker.isRedirected()) {
+    console.log(`[relay_board] following active run pointer: ${lastLoggedActiveDir}`);
+  }
+
+  const syncAndLogActiveDir = () => {
+    tracker.refreshIfChanged();
+    const activeDir = tracker.getActiveDataDir() ?? defaultDataDir;
+    const comparable = process.platform === 'win32' ? activeDir.toLowerCase() : activeDir;
+    const prevComparable =
+      process.platform === 'win32' ? lastLoggedActiveDir.toLowerCase() : lastLoggedActiveDir;
+    if (comparable !== prevComparable) {
+      lastLoggedActiveDir = activeDir;
+      console.log(
+        `[relay_board] active data dir switched (${tracker.isRedirected() ? 'redirected' : 'default'}): ${activeDir}`,
+      );
+    }
+    return activeDir;
+  };
 
   const app = new SidecarApp();
 
   // `/preload.js` is registered automatically by SidecarApp.run(); do not override it.
   app.page('/', () => {
+    syncAndLogActiveDir();
     const html = renderDashboardHtml(tracker.getSnapshot(), {
       preloadJs: true,
       stateUrl: '/api/state',
@@ -178,6 +210,7 @@ export async function startRelayBoardSidecar() {
   app.api(
     '/api/state',
     (data) => {
+      syncAndLogActiveDir();
       const etag = tracker.getEtag();
       const clientEtag = typeof data?.etag === 'string' ? data.etag : '';
       if (clientEtag && clientEtag === etag) {
@@ -203,11 +236,13 @@ export async function startRelayBoardSidecar() {
   app.api(
     '/healthz',
     () => {
+      const activeDataDir = syncAndLogActiveDir();
       const payload = {
         ok: true,
-        dataDirBasename: basename(dataDir),
-        hasData: hasPersistedState(dataDir),
+        dataDirBasename: basename(activeDataDir),
+        hasData: hasPersistedState(activeDataDir),
         etag: tracker.getEtag(),
+        redirected: tracker.isRedirected(),
       };
       return new Response(JSON.stringify(payload), {
         contentType: 'application/json; charset=utf-8',
@@ -232,7 +267,7 @@ export async function startRelayBoardSidecar() {
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
 
-  return { app, tracker, dataDir };
+  return { app, tracker, dataDir: defaultDataDir };
 }
 
 function isDirectMain() {

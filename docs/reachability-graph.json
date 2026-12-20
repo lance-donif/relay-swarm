@@ -132,7 +132,7 @@
     "reachableCount": 54,
     "runtimeReachableCount": 38,
     "buildOrTestOnlyCount": 16,
-    "edgeCount": 112,
+    "edgeCount": 114,
     "brokenEdgeCount": 0,
     "cycleCount": 0,
     "src": {
@@ -578,7 +578,7 @@
         "src/dashboard-server.ts"
       ],
       "entrypointKind": "cli",
-      "inDegree": 6,
+      "inDegree": 7,
       "outDegree": 5
     },
     "src/dashboard-types.ts": {
@@ -653,7 +653,7 @@
         "src/mcp-server.ts"
       ],
       "entrypointKind": "cli",
-      "inDegree": 8,
+      "inDegree": 9,
       "outDegree": 8
     },
     "src/scheduler.ts": {
@@ -779,7 +779,7 @@
       ],
       "entrypointKind": "test",
       "inDegree": 0,
-      "outDegree": 0
+      "outDegree": 2
     }
   },
   "edges": [
@@ -1454,6 +1454,18 @@
       "to": "tests/pbt-harness.ts",
       "kind": "import",
       "specifier": "./pbt-harness.ts"
+    },
+    {
+      "from": "tests/sidecar.test.ts",
+      "to": "src/dashboard-server.ts",
+      "kind": "import",
+      "specifier": "../src/dashboard-server.ts"
+    },
+    {
+      "from": "tests/sidecar.test.ts",
+      "to": "src/mcp-server.ts",
+      "kind": "import",
+      "specifier": "../src/mcp-server.ts"
     }
   ],
   "brokenEdges": [],

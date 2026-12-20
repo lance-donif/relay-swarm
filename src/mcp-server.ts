@@ -27,7 +27,12 @@ import { runIsolatedEval } from './evaluator.ts';
 import type { JudgeBackend } from './judge.ts';
 import { HeuristicStallJudge, createCliJudgeBackend } from './judge.ts';
 import { RelayLogger, computeSimpleDiffSummary } from './logger.ts';
-import { readSnapshotFromDataDir, writeDashboardHtmlFile } from './dashboard-server.ts';
+import {
+  clearActiveRunPointer,
+  readSnapshotFromDataDir,
+  writeActiveRunPointer,
+  writeDashboardHtmlFile,
+} from './dashboard-server.ts';
 
 interface JsonRpcRequest {
   jsonrpc: '2.0';
@@ -356,6 +361,7 @@ export interface RelayMcpServerStateOptions {
 }
 
 export class RelayMcpServerState {
+  private readonly defaultDataDir: string;
   private dataDir: string;
   private config: RelaySwarmConfig;
   private store: ArtifactStore;
@@ -379,9 +385,10 @@ export class RelayMcpServerState {
   private runEpoch = 0;
 
   constructor(initialDataDir?: string, options?: RelayMcpServerStateOptions) {
-    this.dataDir = initialDataDir && initialDataDir.trim()
+    this.defaultDataDir = initialDataDir && initialDataDir.trim()
       ? path.resolve(initialDataDir.trim())
       : resolveDataDir();
+    this.dataDir = this.defaultDataDir;
     fs.mkdirSync(this.dataDir, { recursive: true });
     this.config = this.safeLoadConfig(this.dataDir);
     this.store = new ArtifactStore(
@@ -558,16 +565,37 @@ export class RelayMcpServerState {
     }
   }
 
+  private syncActiveRunPointer(ownerConversationId?: string): void {
+    try {
+      if (sameEntryPath(this.dataDir, this.defaultDataDir)) {
+        clearActiveRunPointer(this.defaultDataDir);
+      } else {
+        writeActiveRunPointer(this.defaultDataDir, this.dataDir, {
+          ownerPid: process.pid,
+          ...(ownerConversationId ? { ownerConversationId } : {}),
+        });
+      }
+    } catch (err) {
+      logError(
+        `Failed to sync active-run pointer: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
   public async handleInit(args: Record<string, unknown>): Promise<unknown> {
     if (typeof args.dataDir === 'string' && args.dataDir.trim() !== '') {
       const trimmedDataDir = args.dataDir.trim();
+      if (trimmedDataDir.includes('\0')) {
+        throw new Error('Invalid dataDir: must not contain NUL bytes');
+      }
       if (UNEXPANDED_VAR_RE.test(trimmedDataDir)) {
         throw new Error(`Invalid dataDir: contains unexpanded variable placeholder "${trimmedDataDir}"`);
       }
     }
     const targetDataDir = typeof args.dataDir === 'string' && args.dataDir.trim()
       ? path.resolve(args.dataDir.trim())
-      : this.dataDir;
+      : this.defaultDataDir;
+    const ownerConversationId = normalizeConversationId(args.ownerConversationId);
 
     const configPatch = (args.config && typeof args.config === 'object')
       ? (args.config as Partial<RelaySwarmConfig>)
@@ -598,6 +626,7 @@ export class RelayMcpServerState {
     this.clearStopFlag();
     const configPath = path.join(this.dataDir, 'config.json');
     saveConfig(this.config, configPath);
+    this.syncActiveRunPointer(ownerConversationId);
 
     let seededArtifact: ArtifactSnapshot | null = null;
     let initialScoreVerified = false;
@@ -1312,7 +1341,16 @@ const TOOL_DEFINITIONS = [
     inputSchema: {
       type: 'object',
       properties: {
-        dataDir: { type: 'string', description: 'Directory for config, artifact store, workspaces, and logs.' },
+        dataDir: {
+          type: 'string',
+          description:
+            'Directory for config, artifact store, workspaces, and logs. Omit by default so state stays in PLUGIN_DATA and the relay_board panel updates automatically. Only override when strict isolation is required; doing so writes an active-run.json pointer in the default dataDir so relay_board follows the run (omitting dataDir on a later relay_init clears the pointer and returns to default).',
+        },
+        ownerConversationId: {
+          type: 'string',
+          description:
+            'Optional caller conversation ID recorded in active-run.json when redirecting to a custom dataDir.',
+        },
         seedDir: { type: 'string', description: 'Optional directory containing initial clean artifact files.' },
         initialScore: { type: 'number', description: 'Baseline score for seeded artifact (when omitted or verifySeed=true, evalCommand is run to verify it).' },
         architectureTag: { type: 'string', description: 'Optional architecture tag for seeded artifact.' },
@@ -1358,7 +1396,11 @@ const TOOL_DEFINITIONS = [
       properties: {
         workerId: { type: 'number', description: 'Optional worker slot ID.' },
         ownerConversationId: { type: 'string', description: 'Optional caller conversation ID used to scope Stop-hook reminders to the owning conversation.' },
-        workerConversationId: { type: 'string', description: 'Optional subagent conversation ID for this worker leg so clicking the bee opens its real conversation.' },
+        workerConversationId: {
+          type: 'string',
+          description:
+            'Optional subagent conversation ID returned by invoke_subagent for this worker leg. Pass it so clicking this bee in the relay_board panel opens its real conversation.',
+        },
       },
     },
   },
@@ -1370,7 +1412,11 @@ const TOOL_DEFINITIONS = [
       properties: {
         legId: { type: 'string', description: 'Leg ID returned by relay_next_leg_spec.' },
         workspaceDir: { type: 'string', description: 'Optional explicit workspace dir fallback.' },
-        workerConversationId: { type: 'string', description: 'Optional subagent conversation ID recorded on the leg log entry (falls back to the ID passed at relay_next_leg_spec).' },
+        workerConversationId: {
+          type: 'string',
+          description:
+            'Optional subagent conversation ID returned by invoke_subagent recorded on the leg log entry (falls back to the ID passed at relay_next_leg_spec). Pass it so clicking this bee in the relay_board panel opens its real conversation.',
+        },
         costUsd: { type: 'number', description: 'Actual cost spent during this leg (emits costWarning when omitted).' },
         architectureTag: { type: 'string', description: 'Optional tag describing the approach tried.' },
         rationale: { type: 'string', description: 'Optional short rationale recorded in leg logs.' },

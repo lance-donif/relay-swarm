@@ -41,8 +41,14 @@ import {
   renderDashboardHtml,
 } from '../src/dashboard.ts';
 import {
+  ACTIVE_RUN_POINTER_FILENAME,
+  clearActiveRunPointer,
   createDashboardStateTracker,
+  getActiveRunPointerPath,
+  readActiveRunPointer,
+  resolveActiveDataDir,
   startDashboardServer,
+  writeActiveRunPointer,
 } from '../src/dashboard-server.ts';
 import {
   FORBIDDEN_STAGING_ENTRIES,
@@ -2320,4 +2326,758 @@ describe('Phase 2: new invariant PBT, differential & stateful tests', () => {
       srvCost.dispose();
     }
   }, 45_000);
+});
+
+// ===========================================================================
+// Matrix 6 — active-run.json Auto-Discovery PBT, Security Fuzz & Stateful Model
+// ===========================================================================
+function assertNoTempPointerFiles(dir: string): void {
+  if (!fs.existsSync(dir)) return;
+  const entries = fs.readdirSync(dir);
+  for (const entry of entries) {
+    expect(entry.endsWith('.tmp')).toBe(false);
+  }
+}
+
+function assertNoStorePollution(defaultDir: string): void {
+  expect(fs.existsSync(path.join(defaultDir, 'store'))).toBe(false);
+  expect(fs.existsSync(path.join(defaultDir, 'store', 'snapshots'))).toBe(false);
+  expect(fs.existsSync(path.join(defaultDir, 'store', ACTIVE_RUN_POINTER_FILENAME))).toBe(false);
+}
+
+function flipPathCaseWin32(absPath: string, mask: number[]): string {
+  if (process.platform !== 'win32') return absPath;
+  let out = '';
+  for (let i = 0; i < absPath.length; i++) {
+    const ch = absPath[i]!;
+    const bit = mask[i % Math.max(1, mask.length)] ?? 0;
+    out += bit === 1 ? ch.toUpperCase() : ch.toLowerCase();
+  }
+  return out;
+}
+
+function makeActiveRunInitConfig(dir: string) {
+  return {
+    dataDir: dir,
+    evalCommand: 'echo SCORE=0',
+    artifactPaths: ['score.txt'],
+    direction: 'max' as const,
+    concurrency: 2,
+    maxTotalLegs: 5,
+    globalBudgetUsd: 10,
+    legBudgetUsd: 2,
+    judge: { ...DEFAULT_JUDGE_CONFIG, enabled: false },
+  };
+}
+
+describe('fast-check Matrix 6: active-run.json auto-discovery PBT & stateful model', () => {
+
+  const safeSegmentArb = fc.oneof(
+    fc.constantFrom(
+      '中文目录',
+      '实验 1',
+      'relay run',
+      '数据_2026',
+      '子目录 alpha',
+      'nested-dir',
+      'run_with space',
+    ),
+    fc
+      .array(
+        fc.constantFrom('a', 'b', 'C', '0', '9', '_', '-', ' ', '中', '文', '实', '验'),
+        { minLength: 1, maxLength: 10 },
+      )
+      .map((chars) => chars.join('').trim())
+      .filter((s) => s.length > 0 && !s.endsWith('.') && !/^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i.test(s)),
+  );
+
+  const trailingSlashArb = fc.constantFrom('', '/', '\\', '//', '\\\\');
+
+  test('Round-trip & normalization conservation for writeActiveRunPointer -> readActiveRunPointer -> resolveActiveDataDir', () => {
+    fc.assert(
+      fc.property(
+        fc.array(safeSegmentArb, { minLength: 1, maxLength: 3 }),
+        trailingSlashArb,
+        fc.option(fc.integer({ min: 1, max: 0x7fffffff }), { nil: undefined }),
+        fc.option(
+          fc
+            .tuple(
+              fc.stringMatching(/^[A-Za-z0-9_-]{1,32}$/),
+              fc.constantFrom('', ' ', '  '),
+              fc.constantFrom('', ' ', '  '),
+            )
+            .map(([id, pre, post]) => `${pre}${id}${post}`),
+          { nil: undefined },
+        ),
+        fc.array(fc.integer({ min: 0, max: 1 }), { minLength: 1, maxLength: 16 }),
+        fc.boolean(),
+        (segments, trailing, ownerPid, ownerConversationId, caseMask, equivalentToDefault) => {
+          const root = makeTempDir('fc-ar-rt-');
+          try {
+            const defaultDir = path.join(root, 'default data');
+            const otherDir = path.join(root, 'other-target');
+            fs.mkdirSync(defaultDir, { recursive: true });
+            fs.mkdirSync(otherDir, { recursive: true });
+
+            const expectedPointerPath = path.join(path.resolve(defaultDir), ACTIVE_RUN_POINTER_FILENAME);
+            expect(getActiveRunPointerPath(defaultDir)).toBe(expectedPointerPath);
+
+            const meta = {
+              ...(ownerPid !== undefined ? { ownerPid } : {}),
+              ...(ownerConversationId !== undefined ? { ownerConversationId } : {}),
+            };
+
+            if (equivalentToDefault) {
+              // Seed an unrelated pointer first to prove writing an equivalent path clears it.
+              expect(writeActiveRunPointer(defaultDir, otherDir)).toBe(true);
+              expect(fs.existsSync(expectedPointerPath)).toBe(true);
+
+              const equivPath = `${flipPathCaseWin32(path.resolve(defaultDir), caseMask)}${trailing}`;
+              const wrote = writeActiveRunPointer(defaultDir, equivPath, meta);
+              expect(wrote).toBe(false);
+              expect(fs.existsSync(expectedPointerPath)).toBe(false);
+              assertNoStorePollution(defaultDir);
+              assertNoTempPointerFiles(defaultDir);
+
+              const resolvedAfterClear = resolveActiveDataDir(defaultDir);
+              expect(resolvedAfterClear.redirected).toBe(false);
+              expect(resolvedAfterClear.activeDataDir).toBe(path.resolve(defaultDir));
+              expect(resolvedAfterClear.defaultDataDir).toBe(path.resolve(defaultDir));
+              expect(resolvedAfterClear.pointer).toBeNull();
+
+              // Also verify externally written self-pointer normalizes to redirected === false.
+              const selfPointer = {
+                version: 1,
+                dataDir: equivPath,
+                updatedAt: new Date().toISOString(),
+                ownerPid: ownerPid ?? process.pid,
+                ...(ownerConversationId ? { ownerConversationId: ownerConversationId.trim() } : {}),
+              };
+              fs.writeFileSync(expectedPointerPath, JSON.stringify(selfPointer), 'utf8');
+              const resolvedSelf = resolveActiveDataDir(defaultDir);
+              expect(resolvedSelf.redirected).toBe(false);
+              expect(resolvedSelf.activeDataDir).toBe(path.resolve(defaultDir));
+              expect(resolvedSelf.defaultDataDir).toBe(path.resolve(defaultDir));
+              expect(resolvedSelf.pointer).not.toBeNull();
+              assertNoStorePollution(defaultDir);
+              assertNoTempPointerFiles(defaultDir);
+              return;
+            }
+
+            const customDir = path.join(root, 'custom', ...segments);
+            fs.mkdirSync(customDir, { recursive: true });
+            const customInput = `${customDir}${trailing}`;
+
+            const wrote = writeActiveRunPointer(defaultDir, customInput, meta);
+            expect(wrote).toBe(true);
+            expect(fs.existsSync(expectedPointerPath)).toBe(true);
+            assertNoStorePollution(defaultDir);
+            assertNoTempPointerFiles(defaultDir);
+
+            const pointer = readActiveRunPointer(defaultDir);
+            expect(pointer).not.toBeNull();
+            expect(pointer!.version).toBe(1);
+            expect(pointer!.dataDir).toBe(path.resolve(customDir));
+            expect(Number.isFinite(Date.parse(pointer!.updatedAt))).toBe(true);
+            expect(pointer!.ownerPid).toBe(ownerPid ?? process.pid);
+            const expectedConv = ownerConversationId?.trim();
+            if (expectedConv) {
+              expect(pointer!.ownerConversationId).toBe(expectedConv);
+            } else {
+              expect(pointer!.ownerConversationId).toBeUndefined();
+            }
+
+            const resolved = resolveActiveDataDir(defaultDir);
+            expect(resolved.defaultDataDir).toBe(path.resolve(defaultDir));
+            expect(resolved.activeDataDir).toBe(path.resolve(customDir));
+            expect(resolved.redirected).toBe(true);
+            expect(resolved.pointer).toEqual(pointer);
+            assertNoStorePollution(defaultDir);
+            assertNoTempPointerFiles(defaultDir);
+
+            clearActiveRunPointer(defaultDir);
+            expect(fs.existsSync(expectedPointerPath)).toBe(false);
+            assertNoStorePollution(defaultDir);
+            const afterClear = resolveActiveDataDir(defaultDir);
+            expect(afterClear.redirected).toBe(false);
+            expect(afterClear.activeDataDir).toBe(path.resolve(defaultDir));
+            expect(afterClear.pointer).toBeNull();
+          } finally {
+            cleanupTempDir(root);
+          }
+        },
+      ),
+      fcParams(80),
+    );
+  }, 30_000);
+
+  test('Security rejection fuzzing & zero chained redirection (A -> B -> C)', () => {
+    const baseIso = new Date().toISOString();
+    const validBaseDir = process.platform === 'win32' ? 'C:\\relay-fuzz-target' : '/tmp/relay-fuzz-target';
+
+    const malformedPayloadArb = fc.oneof(
+      // 1. Random malformed JSON / garbage / empty / whitespace
+      fc.oneof(
+        fc.constant(''),
+        fc.constant('   \r\n\t  '),
+        fc.constant('{'),
+        fc.constant('{"version":1,"dataDir":'),
+        fc.string({ minLength: 1, maxLength: 120 }).filter((s) => {
+          try {
+            const p = JSON.parse(s);
+            return typeof p !== 'object' || p === null || Array.isArray(p) || (p as Record<string, unknown>).version !== 1;
+          } catch {
+            return true;
+          }
+        }),
+      ),
+      // 2. Valid JSON non-objects
+      fc.constantFrom('null', '[]', 'true', 'false', '123', '"hello"'),
+      // 3. Wrong version
+      fc
+        .oneof(fc.constant(0), fc.constant(2), fc.constant(-1), fc.constant(1.5), fc.constant('1'), fc.constant(true), fc.constant(null))
+        .map((version) => JSON.stringify({ version, dataDir: validBaseDir, updatedAt: baseIso })),
+      // 4. Invalid updatedAt
+      fc
+        .constantFrom('', '   ', 'not-a-date', '2026-99-99T00:00:00Z', 'NaN', null, 123456)
+        .map((updatedAt) => JSON.stringify({ version: 1, dataDir: validBaseDir, updatedAt })),
+      // 5. Relative paths
+      fc
+        .constantFrom('.', '..', './run', '../run', 'relative/dir', 'store', 'foo\\bar')
+        .map((dataDir) => JSON.stringify({ version: 1, dataDir, updatedAt: baseIso })),
+      // 6. Forbidden characters (\0, \r, \n, ;, ,)
+      fc
+        .constantFrom('\0', '\r', '\n', ';', ',')
+        .chain((bad) =>
+          safeSegmentArb.map((seg) =>
+            JSON.stringify({
+              version: 1,
+              dataDir: `${validBaseDir}${path.sep}${seg}${bad}tail`,
+              updatedAt: baseIso,
+            }),
+          ),
+        ),
+      // 7. Unexpanded placeholders (${...}, %VAR%)
+      fc
+        .constantFrom('${PLUGIN_DATA}', '${HOME}/relay', '%PLUGIN_DATA%', '%TEMP%\\relay', '${foo}')
+        .map((ph) =>
+          JSON.stringify({
+            version: 1,
+            dataDir: `${validBaseDir}${path.sep}${ph}`,
+            updatedAt: baseIso,
+          }),
+        ),
+      // 8. Leading/trailing whitespace or extra colon in dataDir
+      fc
+        .constantFrom(` ${validBaseDir}`, `${validBaseDir} `, `${validBaseDir}:extra`)
+        .map((dataDir) => JSON.stringify({ version: 1, dataDir, updatedAt: baseIso })),
+      // 9. Invalid ownerPid / ownerConversationId
+      fc
+        .oneof(
+          fc.constant({ ownerPid: 0 }),
+          fc.constant({ ownerPid: -1 }),
+          fc.constant({ ownerPid: 1.5 }),
+          fc.constant({ ownerPid: 0x80000000 }),
+          fc.constant({ ownerPid: '123' }),
+          fc.constant({ ownerPid: null }),
+          fc.constant({ ownerConversationId: '' }),
+          fc.constant({ ownerConversationId: '   ' }),
+          fc.constant({ ownerConversationId: 'a'.repeat(129) }),
+          fc.constant({ ownerConversationId: 'bad..id' }),
+          fc.constant({ ownerConversationId: 'bad\0id' }),
+          fc.constant({ ownerConversationId: 'bad\nid' }),
+          fc.constant({ ownerConversationId: 'bad\rid' }),
+          fc.constant({ ownerConversationId: 42 }),
+          fc.constant({ ownerConversationId: null }),
+        )
+        .map((extra) => JSON.stringify({ version: 1, dataDir: validBaseDir, updatedAt: baseIso, ...extra })),
+      // 10. Oversized payload (> 64 KiB)
+      fc.integer({ min: 65 * 1024 + 1, max: 72 * 1024 }).map((targetBytes) => {
+        const prefix = JSON.stringify({ version: 1, dataDir: validBaseDir, updatedAt: baseIso, pad: '' });
+        const padLen = Math.max(1, targetBytes - prefix.length);
+        return JSON.stringify({
+          version: 1,
+          dataDir: validBaseDir,
+          updatedAt: baseIso,
+          pad: 'x'.repeat(padLen),
+        });
+      }),
+    );
+
+    fc.assert(
+      fc.property(malformedPayloadArb, (rawPayload) => {
+        const root = makeTempDir('fc-ar-fuzz-');
+        try {
+          const defaultDir = path.join(root, 'default');
+          fs.mkdirSync(defaultDir, { recursive: true });
+          fs.writeFileSync(getActiveRunPointerPath(defaultDir), rawPayload, 'utf8');
+
+          const ptr = readActiveRunPointer(defaultDir);
+          expect(ptr).toBeNull();
+
+          const resolved = resolveActiveDataDir(defaultDir);
+          expect(resolved.defaultDataDir).toBe(path.resolve(defaultDir));
+          expect(resolved.activeDataDir).toBe(path.resolve(defaultDir));
+          expect(resolved.redirected).toBe(false);
+          expect(resolved.pointer).toBeNull();
+        } finally {
+          cleanupTempDir(root);
+        }
+      }),
+      fcParams(120),
+    );
+
+    // Non-directory targets (regular file), pointer-as-directory, and invalid writeActiveRunPointer chars
+    fc.assert(
+      fc.property(
+        fc.constantFrom('\0', '\r', '\n', ';', ',', '${PLUGIN_DATA}', '%PLUGIN_DATA%'),
+        safeSegmentArb,
+        (badToken, seg) => {
+          const root = makeTempDir('fc-ar-edge-');
+          try {
+            const defaultDir = path.join(root, 'default');
+            const targetFile = path.join(root, `${seg}.txt`);
+            fs.mkdirSync(defaultDir, { recursive: true });
+            fs.writeFileSync(targetFile, 'not a dir\n', 'utf8');
+
+            // Pointer targeting a regular file falls back safely.
+            expect(writeActiveRunPointer(defaultDir, targetFile)).toBe(true);
+            expect(readActiveRunPointer(defaultDir)).not.toBeNull();
+            const resolvedFile = resolveActiveDataDir(defaultDir);
+            expect(resolvedFile.redirected).toBe(false);
+            expect(resolvedFile.activeDataDir).toBe(path.resolve(defaultDir));
+            expect(resolvedFile.pointer).toBeNull();
+
+            // active-run.json replaced with a directory returns null safely.
+            clearActiveRunPointer(defaultDir);
+            fs.mkdirSync(getActiveRunPointerPath(defaultDir), { recursive: true });
+            expect(readActiveRunPointer(defaultDir)).toBeNull();
+            expect(resolveActiveDataDir(defaultDir)).toEqual({
+              defaultDataDir: path.resolve(defaultDir),
+              activeDataDir: path.resolve(defaultDir),
+              redirected: false,
+              pointer: null,
+            });
+            fs.rmSync(getActiveRunPointerPath(defaultDir), { recursive: true, force: true });
+
+            // writeActiveRunPointer refuses forbidden chars / unexpanded placeholders cleanly with no .tmp residue.
+            const badAbs = `${path.resolve(root)}${path.sep}${seg}_${badToken}`;
+            expect(() => writeActiveRunPointer(defaultDir, badAbs)).toThrow();
+            assertNoTempPointerFiles(defaultDir);
+            assertNoStorePollution(defaultDir);
+          } finally {
+            cleanupTempDir(root);
+          }
+        },
+      ),
+      fcParams(30),
+    );
+
+    // Zero chained redirection: A -> B -> C (with optional cycle C -> A or C -> B)
+    fc.assert(
+      fc.property(
+        safeSegmentArb,
+        safeSegmentArb,
+        safeSegmentArb,
+        fc.constantFrom<'none' | 'cycleA' | 'cycleB'>('none', 'cycleA', 'cycleB'),
+        fc.boolean(),
+        (segA, segB, segC, cTarget, deleteHopB) => {
+          const root = makeTempDir('fc-ar-chain-');
+          try {
+            const dirA = path.join(root, 'A', segA);
+            const dirB = path.join(root, 'B', segB);
+            const dirC = path.join(root, 'C', segC);
+            fs.mkdirSync(dirA, { recursive: true });
+            fs.mkdirSync(dirB, { recursive: true });
+            fs.mkdirSync(dirC, { recursive: true });
+
+            if (cTarget === 'cycleA') {
+              writeActiveRunPointer(dirC, dirA);
+            } else if (cTarget === 'cycleB') {
+              writeActiveRunPointer(dirC, dirB);
+            }
+            writeActiveRunPointer(dirB, dirC);
+            const bPointerBefore = fs.readFileSync(getActiveRunPointerPath(dirB), 'utf8');
+            writeActiveRunPointer(dirA, dirB);
+
+            const tracker = createDashboardStateTracker({ dataDir: dirA, watchIntervalMs: 0 });
+            try {
+              const resolved = resolveActiveDataDir(dirA);
+              expect(resolved.defaultDataDir).toBe(path.resolve(dirA));
+              expect(resolved.activeDataDir).toBe(path.resolve(dirB));
+              expect(resolved.activeDataDir).not.toBe(path.resolve(dirC));
+              expect(resolved.redirected).toBe(true);
+              expect(tracker.getActiveDataDir()).toBe(path.resolve(dirB));
+              expect(tracker.isRedirected()).toBe(true);
+              expect(fs.readFileSync(getActiveRunPointerPath(dirB), 'utf8')).toBe(bPointerBefore);
+
+              if (deleteHopB) {
+                fs.rmSync(dirB, { recursive: true, force: true });
+                const afterDelete = resolveActiveDataDir(dirA);
+                expect(afterDelete.redirected).toBe(false);
+                expect(afterDelete.activeDataDir).toBe(path.resolve(dirA));
+                expect(afterDelete.activeDataDir).not.toBe(path.resolve(dirC));
+                expect(afterDelete.pointer).toBeNull();
+                tracker.refreshIfChanged();
+                expect(tracker.getActiveDataDir()).toBe(path.resolve(dirA));
+                expect(tracker.isRedirected()).toBe(false);
+              }
+            } finally {
+              tracker.close();
+            }
+          } finally {
+            cleanupTempDir(root);
+          }
+        },
+      ),
+      fcParams(40),
+    );
+  }, 30_000);
+
+  test('Stateful model-based testing: active-run.json lifecycle matches exact reference model', async () => {
+    type DirSlot = 'default' | 'customA' | 'customB';
+    type CustomSlot = 'customA' | 'customB';
+    type DefaultStateKind = 'config' | 'pool' | 'poolBak' | 'legacyPool' | 'jsonl';
+
+    interface ActiveRunModel {
+      currentServerDir: DirSlot;
+      pointer: { target: CustomSlot; updatedAtMs: number } | { corrupt: true } | null;
+      defaultStateMtimeMs: number | null;
+      defaultStateIsStrictlyNewer: boolean;
+      syntheticFutureFiles: string[];
+      dirExists: { customA: boolean; customB: boolean };
+    }
+
+    interface ActiveRunReal {
+      defaultDir: string;
+      customA: string;
+      customB: string;
+      server: RelayMcpServerState;
+      tracker: ReturnType<typeof createDashboardStateTracker>;
+    }
+
+    function dirForSlot(r: ActiveRunReal, slot: DirSlot): string {
+      if (slot === 'default') return r.defaultDir;
+      return slot === 'customA' ? r.customA : r.customB;
+    }
+
+    function assertMatchesModel(m: ActiveRunModel, r: ActiveRunReal): void {
+      const resolved = resolveActiveDataDir(r.defaultDir);
+      assertNoTempPointerFiles(r.defaultDir);
+      expect(fs.existsSync(path.join(r.defaultDir, 'store', ACTIVE_RUN_POINTER_FILENAME))).toBe(false);
+
+      if (!m.pointer || 'corrupt' in m.pointer) {
+        expect(resolved.redirected).toBe(false);
+        expect(resolved.activeDataDir).toBe(path.resolve(r.defaultDir));
+        expect(resolved.pointer).toBeNull();
+      } else {
+        const target = m.pointer.target;
+        const targetDir = dirForSlot(r, target);
+        if (!m.dirExists[target]) {
+          expect(resolved.redirected).toBe(false);
+          expect(resolved.activeDataDir).toBe(path.resolve(r.defaultDir));
+          expect(resolved.pointer).toBeNull();
+        } else if (m.defaultStateIsStrictlyNewer) {
+          expect(resolved.redirected).toBe(false);
+          expect(resolved.activeDataDir).toBe(path.resolve(r.defaultDir));
+          expect(resolved.pointer).not.toBeNull();
+        } else {
+          expect(resolved.redirected).toBe(true);
+          expect(resolved.activeDataDir).toBe(path.resolve(targetDir));
+          expect(resolved.pointer?.dataDir).toBe(path.resolve(targetDir));
+        }
+      }
+
+      r.tracker.refreshIfChanged();
+      expect(r.tracker.getActiveDataDir()).toBe(resolved.activeDataDir);
+      expect(r.tracker.isRedirected()).toBe(resolved.redirected);
+    }
+
+    function shiftSyntheticFutureFilesBefore(m: ActiveRunModel, realNowMs: number): void {
+      let maxRemaining: number | null = null;
+      for (const filePath of m.syntheticFutureFiles) {
+        if (!fs.existsSync(filePath)) continue;
+        const mtime = fs.statSync(filePath).mtimeMs;
+        if (mtime > realNowMs) {
+          const earlierSec = (realNowMs - 1000) / 1000;
+          fs.utimesSync(filePath, earlierSec, earlierSec);
+          const shifted = fs.statSync(filePath).mtimeMs;
+          maxRemaining = maxRemaining === null ? shifted : Math.max(maxRemaining, shifted);
+        } else {
+          maxRemaining = maxRemaining === null ? mtime : Math.max(maxRemaining, mtime);
+        }
+      }
+      if (m.syntheticFutureFiles.length > 0 && m.defaultStateMtimeMs !== null && m.defaultStateMtimeMs > realNowMs) {
+        m.defaultStateMtimeMs = maxRemaining;
+      }
+      m.syntheticFutureFiles = [];
+    }
+
+    class InitCommand implements fc.AsyncCommand<ActiveRunModel, ActiveRunReal> {
+      constructor(private readonly slot: DirSlot) {}
+      check(): boolean {
+        return true;
+      }
+      async run(m: ActiveRunModel, r: ActiveRunReal): Promise<void> {
+        // Only rewind files previously pushed into the synthetic future by
+        // touchDefaultStateLater; real mtimes from init(default) are untouched.
+        shiftSyntheticFutureFilesBefore(m, Date.now());
+        const targetDir = dirForSlot(r, this.slot);
+        await r.server.handleInit({
+          dataDir: this.slot === 'default' ? undefined : targetDir,
+          config: makeActiveRunInitConfig(targetDir),
+        });
+        m.currentServerDir = this.slot;
+
+        if (this.slot === 'default') {
+          m.pointer = null;
+          m.defaultStateIsStrictlyNewer = true;
+          const cfgPath = path.join(r.defaultDir, 'config.json');
+          if (fs.existsSync(cfgPath)) {
+            const mtime = fs.statSync(cfgPath).mtimeMs;
+            m.defaultStateMtimeMs = m.defaultStateMtimeMs === null ? mtime : Math.max(m.defaultStateMtimeMs, mtime);
+          }
+          expect(fs.existsSync(getActiveRunPointerPath(r.defaultDir))).toBe(false);
+        } else {
+          m.dirExists[this.slot] = true;
+          m.defaultStateIsStrictlyNewer = false;
+          const ptr = readActiveRunPointer(r.defaultDir);
+          expect(ptr).not.toBeNull();
+          expect(ptr!.dataDir).toBe(path.resolve(targetDir));
+          const updatedAtMs = Date.parse(ptr!.updatedAt);
+          m.pointer = { target: this.slot, updatedAtMs };
+        }
+        assertMatchesModel(m, r);
+      }
+      toString(): string {
+        return `init(${this.slot})`;
+      }
+    }
+
+    class StopCommand implements fc.AsyncCommand<ActiveRunModel, ActiveRunReal> {
+      check(): boolean {
+        return true;
+      }
+      async run(m: ActiveRunModel, r: ActiveRunReal): Promise<void> {
+        const pointerPath = getActiveRunPointerPath(r.defaultDir);
+        const beforeExists = fs.existsSync(pointerPath);
+        const beforeBytes = beforeExists ? fs.readFileSync(pointerPath) : null;
+
+        r.server.handleStop({ reason: 'fc_model_stop' });
+        if (m.currentServerDir === 'customA') m.dirExists.customA = true;
+        if (m.currentServerDir === 'customB') m.dirExists.customB = true;
+
+        const afterExists = fs.existsSync(pointerPath);
+        expect(afterExists).toBe(beforeExists);
+        if (beforeBytes !== null) {
+          expect(fs.readFileSync(pointerPath)).toEqual(beforeBytes);
+        }
+        assertMatchesModel(m, r);
+      }
+      toString(): string {
+        return 'stop';
+      }
+    }
+
+    class TouchDefaultStateLaterCommand implements fc.AsyncCommand<ActiveRunModel, ActiveRunReal> {
+      constructor(private readonly kind: DefaultStateKind) {}
+      check(): boolean {
+        return true;
+      }
+      async run(m: ActiveRunModel, r: ActiveRunReal): Promise<void> {
+        let targetFile: string;
+        let content: string;
+        if (this.kind === 'config') {
+          targetFile = path.join(r.defaultDir, 'config.json');
+          content = `${JSON.stringify(makeActiveRunInitConfig(r.defaultDir), null, 2)}\n`;
+        } else if (this.kind === 'pool') {
+          targetFile = getStorePoolPath(r.defaultDir);
+          content = '{"direction":"max","topK":3,"bestArtifactId":null,"topKIds":[],"history":[]}\n';
+        } else if (this.kind === 'poolBak') {
+          targetFile = getStorePoolBackupPath(r.defaultDir);
+          content = '{"direction":"max","topK":3,"bestArtifactId":null,"topKIds":[],"history":[]}\n';
+        } else if (this.kind === 'legacyPool') {
+          targetFile = path.join(r.defaultDir, 'pool.json');
+          content = '{"direction":"max","topK":3,"bestArtifactId":null,"topKIds":[],"history":[]}\n';
+        } else {
+          targetFile = path.join(r.defaultDir, 'logs', 'run.jsonl');
+          content = `${JSON.stringify(makeLogEntry({ legId: 'touch-0', finalScore: 1 }))}\n`;
+        }
+
+        fs.mkdirSync(path.dirname(targetFile), { recursive: true });
+        fs.writeFileSync(targetFile, content, 'utf8');
+
+        const baseMs = Math.max(
+          Date.now(),
+          m.defaultStateMtimeMs ?? 0,
+          m.pointer && !('corrupt' in m.pointer) ? m.pointer.updatedAtMs : 0,
+        );
+        const futureMs = baseMs + 5_000;
+        fs.utimesSync(targetFile, futureMs / 1000, futureMs / 1000);
+        if (!m.syntheticFutureFiles.includes(targetFile)) m.syntheticFutureFiles.push(targetFile);
+        m.defaultStateMtimeMs = futureMs;
+        m.defaultStateIsStrictlyNewer = true;
+
+        assertMatchesModel(m, r);
+      }
+      toString(): string {
+        return `touchDefaultStateLater(${this.kind})`;
+      }
+    }
+
+    class DeleteCustomDirCommand implements fc.AsyncCommand<ActiveRunModel, ActiveRunReal> {
+      constructor(private readonly target: CustomSlot) {}
+      check(): boolean {
+        return true;
+      }
+      async run(m: ActiveRunModel, r: ActiveRunReal): Promise<void> {
+        const dir = dirForSlot(r, this.target);
+        fs.rmSync(dir, { recursive: true, force: true });
+        m.dirExists[this.target] = false;
+        assertMatchesModel(m, r);
+      }
+      toString(): string {
+        return `deleteCustomDir(${this.target})`;
+      }
+    }
+
+    class RestoreCustomDirCommand implements fc.AsyncCommand<ActiveRunModel, ActiveRunReal> {
+      constructor(private readonly target: CustomSlot) {}
+      check(): boolean {
+        return true;
+      }
+      async run(m: ActiveRunModel, r: ActiveRunReal): Promise<void> {
+        const dir = dirForSlot(r, this.target);
+        fs.mkdirSync(dir, { recursive: true });
+        m.dirExists[this.target] = true;
+        assertMatchesModel(m, r);
+      }
+      toString(): string {
+        return `restoreCustomDir(${this.target})`;
+      }
+    }
+
+    class WriteCorruptPointerCommand implements fc.AsyncCommand<ActiveRunModel, ActiveRunReal> {
+      constructor(private readonly raw: string) {}
+      check(): boolean {
+        return true;
+      }
+      async run(m: ActiveRunModel, r: ActiveRunReal): Promise<void> {
+        fs.writeFileSync(getActiveRunPointerPath(r.defaultDir), this.raw, 'utf8');
+        m.pointer = { corrupt: true };
+        assertMatchesModel(m, r);
+      }
+      toString(): string {
+        return 'writeCorruptPointer';
+      }
+    }
+
+    const commandArb = fc.commands(
+      [
+        fc.constantFrom<DirSlot>('default', 'customA', 'customB').map((slot) => new InitCommand(slot)),
+        fc.constant(new StopCommand()),
+        fc
+          .constantFrom<DefaultStateKind>('config', 'pool', 'poolBak', 'legacyPool', 'jsonl')
+          .map((kind) => new TouchDefaultStateLaterCommand(kind)),
+        fc.constantFrom<CustomSlot>('customA', 'customB').map((target) => new DeleteCustomDirCommand(target)),
+        fc.constantFrom<CustomSlot>('customA', 'customB').map((target) => new RestoreCustomDirCommand(target)),
+        fc
+          .constantFrom(
+            '{broken json',
+            JSON.stringify({ version: 2, dataDir: '/tmp/x', updatedAt: new Date().toISOString() }),
+            JSON.stringify({ version: 1, dataDir: 'relative/path', updatedAt: new Date().toISOString() }),
+            JSON.stringify({ version: 1, dataDir: '${PLUGIN_DATA}', updatedAt: new Date().toISOString() }),
+          )
+          .map((raw) => new WriteCorruptPointerCommand(raw)),
+      ],
+      { maxCommands: 16 },
+    );
+
+    await fc.assert(
+      fc.asyncProperty(commandArb, async (cmds) => {
+        const root = makeTempDir('fc-ar-model-');
+        const defaultDir = path.join(root, 'default');
+        const customA = path.join(root, 'custom A 中文');
+        const customB = path.join(root, 'custom B');
+        fs.mkdirSync(defaultDir, { recursive: true });
+        fs.mkdirSync(customA, { recursive: true });
+        fs.mkdirSync(customB, { recursive: true });
+
+        const server = new RelayMcpServerState(defaultDir, {
+          evalFn: async () => ({
+            score: 1,
+            rawOutput: 'SCORE=1',
+            stderr: '',
+            durationMs: 1,
+            exitCode: 0,
+            tampered: false,
+          }),
+        });
+        const tracker = createDashboardStateTracker({ dataDir: defaultDir, watchIntervalMs: 0 });
+        try {
+          const model: ActiveRunModel = {
+            currentServerDir: 'default',
+            pointer: null,
+            defaultStateMtimeMs: null,
+            defaultStateIsStrictlyNewer: false,
+            syntheticFutureFiles: [],
+            dirExists: { customA: true, customB: true },
+          };
+          const real: ActiveRunReal = { defaultDir, customA, customB, server, tracker };
+          await fc.asyncModelRun(() => ({ model, real }), cmds);
+        } finally {
+          tracker.close();
+          server.dispose();
+          cleanupTempDir(root);
+        }
+      }),
+      fcParams(35),
+    );
+  }, 45_000);
+
+  test('Same-millisecond sub-ms NTFS mtime race: prior default writes never shadow newer active-run pointer', () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom<'config.json' | 'store/pool.json' | 'logs/run.jsonl'>(
+          'config.json',
+          'store/pool.json',
+          'logs/run.jsonl',
+        ),
+        fc.integer({ min: 1, max: 5 }),
+        (relPath, writeCount) => {
+          const root = makeTempDir('fc-ar-subms-');
+          try {
+            const defaultDir = path.join(root, 'default');
+            const customDir = path.join(root, 'custom');
+            fs.mkdirSync(defaultDir, { recursive: true });
+            fs.mkdirSync(customDir, { recursive: true });
+
+            const targetFile = path.join(defaultDir, ...relPath.split('/'));
+            fs.mkdirSync(path.dirname(targetFile), { recursive: true });
+
+            let content: string;
+            if (relPath === 'config.json') {
+              content = `${JSON.stringify(makeActiveRunInitConfig(defaultDir), null, 2)}\n`;
+            } else if (relPath === 'store/pool.json') {
+              content = '{"direction":"max","topK":3,"bestArtifactId":null,"topKIds":[],"history":[]}\n';
+            } else {
+              content = `${JSON.stringify(makeLogEntry({ legId: 'subms-0', finalScore: 1 }))}\n`;
+            }
+
+            for (let i = 0; i < writeCount; i++) {
+              fs.writeFileSync(targetFile, content, 'utf8');
+            }
+            expect(writeActiveRunPointer(defaultDir, customDir)).toBe(true);
+
+            const resolved = resolveActiveDataDir(defaultDir);
+            expect(resolved.redirected).toBe(true);
+            expect(resolved.activeDataDir).toBe(path.resolve(customDir));
+          } finally {
+            cleanupTempDir(root);
+          }
+        },
+      ),
+      fcParams(60),
+    );
+  }, 30_000);
 });

@@ -1,12 +1,33 @@
 import { describe, expect, test } from 'bun:test';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import {
+  ACTIVE_RUN_POINTER_FILENAME,
+  clearActiveRunPointer,
+  createDashboardStateTracker,
+  getActiveRunPointerPath,
+  readActiveRunPointer,
+  resolveActiveDataDir,
+  writeActiveRunPointer,
+} from '../src/dashboard-server.ts';
+import { RelayMcpServerState } from '../src/mcp-server.ts';
 
 interface SidecarMainModule {
   DEFAULT_POLL_INTERVAL_MS: number;
   PLUGIN_NAME: string;
   SIDECAR_CSP: string;
+  buildHealthzPayload: (
+    tracker: ReturnType<typeof createDashboardStateTracker>,
+    fallbackDataDir: string,
+  ) => {
+    ok: boolean;
+    dataDirBasename: string;
+    hasData: boolean;
+    etag: string;
+    redirected: boolean;
+  };
   resolveCoordinatorConversationId: (
     env?: Record<string, string | undefined>,
   ) => string | undefined;
@@ -26,6 +47,7 @@ const {
   DEFAULT_POLL_INTERVAL_MS,
   PLUGIN_NAME,
   SIDECAR_CSP,
+  buildHealthzPayload,
   resolveCoordinatorConversationId,
   resolveRelayDataDir,
 } = (await import(pathToFileURL(SIDECAR_MAIN_PATH).href)) as SidecarMainModule;
@@ -273,6 +295,251 @@ describe('resolveCoordinatorConversationId', () => {
           ANTIGRAVITY_CONVERSATION_ID: bad,
         }),
       ).toBeUndefined();
+    }
+  });
+});
+
+function makeTempDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function writeMinimalPool(dataDir: string, score: number, id = 'art-1'): void {
+  const storeDir = path.join(dataDir, 'store');
+  fs.mkdirSync(storeDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(storeDir, 'pool.json'),
+    JSON.stringify({
+      direction: 'max',
+      topK: 2,
+      bestArtifactId: id,
+      topKIds: [id],
+      history: [
+        {
+          id,
+          legId: 'leg-1',
+          workerId: 0,
+          parentArtifactId: null,
+          score,
+          snapshotDir: path.join(storeDir, 'snapshots', id),
+          artifactPaths: ['solution.ts'],
+          fileHashes: {},
+          createdAt: new Date().toISOString(),
+        },
+      ],
+    }),
+    'utf8',
+  );
+}
+
+describe('custom dataDir auto-discovery (active-run.json)', () => {
+  test('RelayMcpServerState writes pointer outside store/, preserves on stop, clears on return to default, and rejects NUL', async () => {
+    const defaultDir = makeTempDir('rs-default-');
+    const customDir = makeTempDir('rs-custom-');
+    const server = new RelayMcpServerState(defaultDir);
+    const pointerPath = getActiveRunPointerPath(defaultDir);
+
+    try {
+      // Redirecting to a custom dataDir writes <defaultDir>/active-run.json atomically
+      await server.handleInit({
+        dataDir: customDir,
+        ownerConversationId: 'conv-owner-123',
+        config: { evalCommand: 'node -e "console.log(JSON.stringify({score:1}))"', artifactPaths: ['a.ts'] },
+      });
+
+      expect(fs.existsSync(pointerPath)).toBe(true);
+      expect(fs.existsSync(path.join(defaultDir, 'store', ACTIVE_RUN_POINTER_FILENAME))).toBe(false);
+      expect(fs.readdirSync(defaultDir).filter((f) => f.endsWith('.tmp'))).toEqual([]);
+
+      const pointer = readActiveRunPointer(defaultDir);
+      expect(pointer).not.toBeNull();
+      expect(pointer!.version).toBe(1);
+      expect(pointer!.dataDir).toBe(path.resolve(customDir));
+      expect(pointer!.ownerPid).toBe(process.pid);
+      expect(pointer!.ownerConversationId).toBe('conv-owner-123');
+
+      // relay_stop keeps the pointer so the panel still shows the finished run
+      server.handleStop({ reason: 'done' });
+      expect(fs.existsSync(pointerPath)).toBe(true);
+
+      // Rejects NUL bytes in dataDir without touching pointer
+      await expect(server.handleInit({ dataDir: `${customDir}\0evil` })).rejects.toThrow(/NUL/i);
+      expect(fs.existsSync(pointerPath)).toBe(true);
+
+      // Calling relay_init without dataDir returns to defaultDataDir and clears active-run.json
+      const resetRes = (await server.handleInit({
+        config: { evalCommand: 'node -e "console.log(JSON.stringify({score:1}))"', artifactPaths: ['a.ts'] },
+      })) as { dataDir: string };
+      expect(path.resolve(resetRes.dataDir)).toBe(path.resolve(defaultDir));
+      expect(fs.existsSync(pointerPath)).toBe(false);
+
+      // Re-redirect, then return explicitly using defaultDir (testing case-insensitivity on Windows)
+      await server.handleInit({
+        dataDir: customDir,
+        config: { evalCommand: 'node -e "console.log(JSON.stringify({score:1}))"', artifactPaths: ['a.ts'] },
+      });
+      expect(fs.existsSync(pointerPath)).toBe(true);
+
+      const sameDefault =
+        process.platform === 'win32'
+          ? defaultDir.replace(/^[a-z]:/, (m) => m.toUpperCase()).replace(/\\([^\\]+)$/, (_m, seg: string) => `\\${seg.toUpperCase()}`)
+          : defaultDir;
+      await server.handleInit({
+        dataDir: sameDefault,
+        config: { evalCommand: 'node -e "console.log(JSON.stringify({score:1}))"', artifactPaths: ['a.ts'] },
+      });
+      expect(fs.existsSync(pointerPath)).toBe(false);
+    } finally {
+      server.dispose();
+      fs.rmSync(defaultDir, { recursive: true, force: true });
+      fs.rmSync(customDir, { recursive: true, force: true });
+    }
+  });
+
+  test('resolveActiveDataDir validates strictly, avoids chaining, and prefers strictly newer defaultDir state', () => {
+    const defaultDir = makeTempDir('rs-res-default-');
+    const customA = makeTempDir('rs-res-a-');
+    const customB = makeTempDir('rs-res-b-');
+    const regularFile = path.join(defaultDir, 'not-a-dir.txt');
+    fs.writeFileSync(regularFile, 'hello', 'utf8');
+    const pointerPath = getActiveRunPointerPath(defaultDir);
+
+    try {
+      // Missing pointer -> defaultDir
+      expect(resolveActiveDataDir(defaultDir)).toMatchObject({
+        activeDataDir: path.resolve(defaultDir),
+        redirected: false,
+      });
+
+      // Malformed/invalid pointer payloads all fall back safely
+      const badPayloads = [
+        '',
+        '{corrupt',
+        '[]',
+        JSON.stringify({ version: 2, dataDir: customA, updatedAt: new Date().toISOString() }),
+        JSON.stringify({ version: 1, dataDir: 'relative/dir', updatedAt: new Date().toISOString() }),
+        JSON.stringify({ version: 1, dataDir: '${PLUGIN_DATA}', updatedAt: new Date().toISOString() }),
+        JSON.stringify({ version: 1, dataDir: '%TEMP%\\rs', updatedAt: new Date().toISOString() }),
+        JSON.stringify({ version: 1, dataDir: `${customA}\0`, updatedAt: new Date().toISOString() }),
+        JSON.stringify({ version: 1, dataDir: regularFile, updatedAt: new Date().toISOString() }),
+        JSON.stringify({ version: 1, dataDir: path.join(defaultDir, 'missing-target'), updatedAt: new Date().toISOString() }),
+        JSON.stringify({ version: 1, dataDir: customA, updatedAt: 'not-a-date' }),
+        JSON.stringify({ version: 1, dataDir: customA, updatedAt: new Date().toISOString(), ownerPid: -1 }),
+        JSON.stringify({ version: 1, dataDir: customA, updatedAt: new Date().toISOString(), ownerConversationId: 'bad..id' }),
+      ];
+      for (const bad of badPayloads) {
+        fs.writeFileSync(pointerPath, bad, 'utf8');
+        expect(resolveActiveDataDir(defaultDir)).toMatchObject({
+          activeDataDir: path.resolve(defaultDir),
+          redirected: false,
+        });
+      }
+
+      // Oversized pointer (>64KB) rejected
+      fs.writeFileSync(pointerPath, 'x'.repeat(70 * 1024), 'utf8');
+      expect(readActiveRunPointer(defaultDir)).toBeNull();
+
+      // Valid pointer to defaultDir itself counts as not redirected
+      fs.writeFileSync(
+        pointerPath,
+        JSON.stringify({ version: 1, dataDir: defaultDir, updatedAt: new Date().toISOString() }),
+        'utf8',
+      );
+      expect(resolveActiveDataDir(defaultDir)).toMatchObject({
+        activeDataDir: path.resolve(defaultDir),
+        redirected: false,
+      });
+
+      // Chained pointer inside customA pointing to customB is NOT followed
+      writeActiveRunPointer(customA, customB);
+      writeActiveRunPointer(defaultDir, customA);
+      expect(resolveActiveDataDir(defaultDir)).toMatchObject({
+        activeDataDir: path.resolve(customA),
+        redirected: true,
+      });
+
+      // If defaultDir has strictly newer persisted state than pointer.updatedAt, fall back to defaultDir
+      const pastIso = new Date(Date.now() - 60_000).toISOString();
+      fs.writeFileSync(
+        pointerPath,
+        JSON.stringify({ version: 1, dataDir: customA, updatedAt: pastIso }),
+        'utf8',
+      );
+      writeMinimalPool(defaultDir, 77);
+      expect(resolveActiveDataDir(defaultDir)).toMatchObject({
+        activeDataDir: path.resolve(defaultDir),
+        redirected: false,
+      });
+
+      // A fresh pointer written after defaultDir state wins again
+      writeActiveRunPointer(defaultDir, customA);
+      expect(resolveActiveDataDir(defaultDir)).toMatchObject({
+        activeDataDir: path.resolve(customA),
+        redirected: true,
+      });
+
+      clearActiveRunPointer(defaultDir);
+      expect(resolveActiveDataDir(defaultDir)).toMatchObject({
+        activeDataDir: path.resolve(defaultDir),
+        redirected: false,
+      });
+    } finally {
+      fs.rmSync(defaultDir, { recursive: true, force: true });
+      fs.rmSync(customA, { recursive: true, force: true });
+      fs.rmSync(customB, { recursive: true, force: true });
+    }
+  });
+
+  test('createDashboardStateTracker and buildHealthzPayload follow pointer creation, target deletion/recovery, and removal', () => {
+    const defaultDir = makeTempDir('rs-trk-default-');
+    const customDir = makeTempDir('rs-trk-custom-');
+    const tracker = createDashboardStateTracker({
+      dataDir: defaultDir,
+      watchIntervalMs: 0,
+    });
+
+    try {
+      // Initially empty on defaultDir
+      const h0 = buildHealthzPayload(tracker, defaultDir);
+      expect(h0.ok).toBe(true);
+      expect(h0.dataDirBasename).toBe(path.basename(defaultDir));
+      expect(h0.hasData).toBe(false);
+      expect(h0.redirected).toBe(false);
+
+      // Write data in customDir + pointer in defaultDir -> switches immediately
+      writeMinimalPool(customDir, 88.5, 'custom-art-1');
+      writeActiveRunPointer(defaultDir, customDir);
+      const h1 = buildHealthzPayload(tracker, defaultDir);
+      expect(h1.dataDirBasename).toBe(path.basename(customDir));
+      expect(h1.hasData).toBe(true);
+      expect(h1.redirected).toBe(true);
+      expect(tracker.getSnapshot().bestScore).toBe(88.5);
+
+      // Delete customDir -> falls back safely to defaultDir
+      fs.rmSync(customDir, { recursive: true, force: true });
+      const h2 = buildHealthzPayload(tracker, defaultDir);
+      expect(h2.dataDirBasename).toBe(path.basename(defaultDir));
+      expect(h2.hasData).toBe(false);
+      expect(h2.redirected).toBe(false);
+      expect(tracker.getSnapshot().bestScore).toBeUndefined();
+
+      // Re-create customDir with new data -> automatically recovers redirection
+      writeMinimalPool(customDir, 99.1, 'custom-art-2');
+      const h3 = buildHealthzPayload(tracker, defaultDir);
+      expect(h3.dataDirBasename).toBe(path.basename(customDir));
+      expect(h3.hasData).toBe(true);
+      expect(h3.redirected).toBe(true);
+      expect(tracker.getSnapshot().bestScore).toBe(99.1);
+
+      // Remove pointer -> returns to defaultDir
+      clearActiveRunPointer(defaultDir);
+      const h4 = buildHealthzPayload(tracker, defaultDir);
+      expect(h4.dataDirBasename).toBe(path.basename(defaultDir));
+      expect(h4.hasData).toBe(false);
+      expect(h4.redirected).toBe(false);
+    } finally {
+      tracker.close();
+      fs.rmSync(defaultDir, { recursive: true, force: true });
+      fs.rmSync(customDir, { recursive: true, force: true });
     }
   });
 });
