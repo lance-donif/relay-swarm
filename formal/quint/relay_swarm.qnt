@@ -49,9 +49,16 @@ module relay_swarm {
   var prevBestId: int
   var prevPromotedIds: Set[int]
 
+  // Upgraded architecture state variables (Nelson/ASHA tapering, ALPS young layers, Island Ring)
+  var currentWidth: int
+  var youngLayerIds: Set[int]
+  var islandCount: int
+  var migrationCount: int
+
   // Initial state: baseline snapshot 0 is already promoted and kept; direction is nondeterministic ("max" or "min").
   action init: bool = {
     nondet d = Set("max", "min").oneOf()
+    nondet islands = Set(1, 2, 3).oneOf()
     all {
       legCount' = 0,
       activeLegIds' = Set(),
@@ -77,16 +84,21 @@ module relay_swarm {
       prevBestScore' = BASELINE_SCORE,
       prevBestId' = 0,
       prevPromotedIds' = Set(0),
+      currentWidth' = MAX_PARALLEL_CAP,
+      youngLayerIds' = Set(),
+      islandCount' = islands,
+      migrationCount' = 0,
     }
   }
 
   // Spawn a new optimization leg with a unique monotonic ID and reserve its budget.
   action spawnLeg: bool = {
     val nextId = legCount + 1
+    nondet isYoung = Set(false, true).oneOf()
     all {
       not(stopped),
       legCount < maxLegs,
-      activeLegIds.size() < maxParallel,
+      activeLegIds.size() < currentWidth,
       spentBudget + reservedBudget + LEG_COST <= budgetCap,
       legCount' = nextId,
       activeLegIds' = activeLegIds.union(Set(nextId)),
@@ -112,6 +124,10 @@ module relay_swarm {
       prevBestScore' = bestScore,
       prevBestId' = bestId,
       prevPromotedIds' = promotedIds,
+      currentWidth' = currentWidth,
+      youngLayerIds' = if (isYoung) youngLayerIds.union(Set(nextId)) else youngLayerIds,
+      islandCount' = islandCount,
+      migrationCount' = migrationCount,
     }
   }
 
@@ -148,6 +164,10 @@ module relay_swarm {
     prevBestScore' = bestScore,
     prevBestId' = bestId,
     prevPromotedIds' = promotedIds,
+    currentWidth' = currentWidth,
+    youngLayerIds' = youngLayerIds,
+    islandCount' = islandCount,
+    migrationCount' = migrationCount,
   }
 
   // Reject a non-improving, invalid, tampered, or post-stop candidate leg; release reservation and settle actual cost.
@@ -180,6 +200,10 @@ module relay_swarm {
     prevBestScore' = bestScore,
     prevBestId' = bestId,
     prevPromotedIds' = promotedIds,
+    currentWidth' = currentWidth,
+    youngLayerIds' = youngLayerIds,
+    islandCount' = islandCount,
+    migrationCount' = migrationCount,
   }
 
   // Wipe an active leg workspace without modifying promoted global best; release reservation and settle actual cost.
@@ -211,6 +235,10 @@ module relay_swarm {
     prevBestScore' = bestScore,
     prevBestId' = bestId,
     prevPromotedIds' = promotedIds,
+    currentWidth' = currentWidth,
+    youngLayerIds' = youngLayerIds.exclude(Set(legId)),
+    islandCount' = islandCount,
+    migrationCount' = migrationCount,
   }
 
   // Prune snapshots down to promoted IDs, always preserving bestId.
@@ -239,6 +267,10 @@ module relay_swarm {
     prevBestScore' = bestScore,
     prevBestId' = bestId,
     prevPromotedIds' = promotedIds,
+    currentWidth' = currentWidth,
+    youngLayerIds' = youngLayerIds,
+    islandCount' = islandCount,
+    migrationCount' = migrationCount,
   }
 
   // Request cooperative stop; forbids further spawns and promotions while allowing active legs to drain.
@@ -268,6 +300,10 @@ module relay_swarm {
     prevBestScore' = bestScore,
     prevBestId' = bestId,
     prevPromotedIds' = promotedIds,
+    currentWidth' = currentWidth,
+    youngLayerIds' = youngLayerIds,
+    islandCount' = islandCount,
+    migrationCount' = migrationCount,
   }
 
   // Resolve any active leg out-of-order with improving, equal, worse, tampered, or failed outcomes.
@@ -287,12 +323,87 @@ module relay_swarm {
     }
   }
 
+  // Monotonically narrow concurrency width (Nelson/ASHA tapering), never dropping below 1.
+  action taperWidth: bool = {
+    all {
+      not(stopped),
+      currentWidth > 1,
+      nondet nextWidth = 1.to(currentWidth - 1).oneOf()
+      all {
+        legCount' = legCount,
+        activeLegIds' = activeLegIds,
+        promotedIds' = promotedIds,
+        rejectedIds' = rejectedIds,
+        wipedIds' = wipedIds,
+        keptIds' = keptIds,
+        legScores' = legScores,
+        spentBudget' = spentBudget,
+        reservedBudget' = reservedBudget,
+        budgetCap' = budgetCap,
+        maxLegs' = maxLegs,
+        maxParallel' = maxParallel,
+        direction' = direction,
+        baselineScore' = baselineScore,
+        bestScore' = bestScore,
+        bestId' = bestId,
+        stopped' = stopped,
+        wasStopped' = stopped,
+        prevLegCount' = legCount,
+        prevSpentBudget' = spentBudget,
+        prevReservedBudget' = reservedBudget,
+        prevBestScore' = bestScore,
+        prevBestId' = bestId,
+        prevPromotedIds' = promotedIds,
+        currentWidth' = nextWidth,
+        youngLayerIds' = youngLayerIds,
+        islandCount' = islandCount,
+        migrationCount' = migrationCount,
+      }
+    }
+  }
+
+  // Execute a non-self-loop Island Ring migration step when at least 2 islands exist and run is active.
+  action migrateRing: bool = all {
+    islandCount >= 2,
+    not(stopped),
+    legCount' = legCount,
+    activeLegIds' = activeLegIds,
+    promotedIds' = promotedIds,
+    rejectedIds' = rejectedIds,
+    wipedIds' = wipedIds,
+    keptIds' = keptIds,
+    legScores' = legScores,
+    spentBudget' = spentBudget,
+    reservedBudget' = reservedBudget,
+    budgetCap' = budgetCap,
+    maxLegs' = maxLegs,
+    maxParallel' = maxParallel,
+    direction' = direction,
+    baselineScore' = baselineScore,
+    bestScore' = bestScore,
+    bestId' = bestId,
+    stopped' = stopped,
+    wasStopped' = stopped,
+    prevLegCount' = legCount,
+    prevSpentBudget' = spentBudget,
+    prevReservedBudget' = reservedBudget,
+    prevBestScore' = bestScore,
+    prevBestId' = bestId,
+    prevPromotedIds' = promotedIds,
+    currentWidth' = currentWidth,
+    youngLayerIds' = youngLayerIds,
+    islandCount' = islandCount,
+    migrationCount' = migrationCount + 1,
+  }
+
   // Next-state relation.
   action step: bool = any {
     spawnLeg,
     resolveActiveLeg,
     pruneSnapshots,
     requestStop,
+    taperWidth,
+    migrateRing,
   }
 
   // Strong safety invariants
@@ -339,6 +450,17 @@ module relay_swarm {
   val stoppedFreezesPromotions: bool =
     wasStopped implies (bestScore == prevBestScore and bestId == prevBestId and promotedIds == prevPromotedIds)
 
+  // Upgraded architecture invariants
+  val widthTaperBounded: bool =
+    1 <= currentWidth and currentWidth <= maxParallel and activeLegIds.size() <= maxParallel
+
+  val youngLayerValid: bool =
+    youngLayerIds.forall(id => id >= 1 and id <= legCount) and
+    youngLayerIds.intersect(wipedIds) == Set()
+
+  val islandStateValid: bool =
+    islandCount >= 1 and migrationCount >= 0 and (islandCount == 1 implies migrationCount == 0)
+
   val allInvariants: bool = all {
     budgetBounded,
     reservationMatchesActive,
@@ -352,5 +474,8 @@ module relay_swarm {
     stopMonotonic,
     stoppedFreezesSpawns,
     stoppedFreezesPromotions,
+    widthTaperBounded,
+    youngLayerValid,
+    islandStateValid,
   }
 }

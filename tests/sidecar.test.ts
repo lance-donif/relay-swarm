@@ -131,8 +131,8 @@ describe('sidecars/relay_board manifests & security contract', () => {
 
 describe('resolveRelayDataDir', () => {
   const home = 'C:\\Users\\tester';
-  const relayAbs = path.resolve('C:\\custom\\relay-data');
-  const pluginAbs = path.resolve('C:\\custom\\plugin-data');
+  const relayAbs = path.win32.resolve('C:\\custom\\relay-data');
+  const pluginAbs = path.win32.resolve('C:\\custom\\plugin-data');
   const appDataAbs = 'C:\\Users\\tester\\.gemini\\antigravity';
   const execDataWin = 'C:\\Users\\tester\\.gemini\\antigravity\\SIDECAR_DATA\\relay-swarm\\relay_board\\data';
   const execDataPosix = '/home/tester/.gemini/antigravity/sidecar_data/relay-swarm/relay_board/data';

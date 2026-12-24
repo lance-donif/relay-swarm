@@ -68,3 +68,106 @@ export type {
   DashboardServerOptions,
   DashboardServerHandle,
 } from './dashboard-server.ts';
+export {
+  createSeededRng,
+  KISSAT_DEFAULT_PREFIX,
+  KISSAT_DEFAULT_CYCLE,
+  RephasingScheduler,
+  selectDistinctNichePair,
+  computeAlpsMaxAge,
+  AlpsAgeLayer,
+  AlpsArchive,
+  makeNicheKey,
+  computeParentDecayWeight,
+  MapElitesArchive,
+} from './rephasing-archive.ts';
+export type {
+  RephasingMode,
+  NicheTaggedEntry,
+  RephasingSchedulerOptions,
+  AlpsAgingScheme,
+  AlpsEntry,
+  AlpsInsertResult,
+  AlpsPromotionEvent,
+  AlpsArchiveOptions,
+  BehaviorDescriptor,
+  MapElitesEntry,
+  MapElitesInsertResult,
+  SamplingProbability,
+  MapElitesArchiveOptions,
+} from './rephasing-archive.ts';
+export {
+  normalizeAshaConfig,
+  AshaTaperScheduler,
+  ParallelTemperingLadder,
+} from './asha-tempering.ts';
+export type {
+  AshaConfig,
+  NormalizedAshaConfig,
+  RungStats,
+  TemperatureTier,
+  LadderSlot,
+  ParallelTemperingOptions,
+  SwapResult,
+  PairSwapStats,
+  AdaptLadderResult,
+} from './asha-tempering.ts';
+export {
+  DEFAULT_ISLAND_TOPOLOGY,
+  DEFAULT_MIGRATION_POLICY,
+  DEFAULT_ELITE_CAPACITY,
+  DEFAULT_MIGRATION_INTERVAL,
+  DEFAULT_MIGRATION_RATE,
+  DEFAULT_EVAPORATION_RATE,
+  DEFAULT_TAU_MIN,
+  DEFAULT_TAU_MAX,
+  IslandSwarmTopology,
+} from './island-topology.ts';
+export type {
+  IslandTopologyKind,
+  MigrationPolicy,
+  IslandElite,
+  IslandMigrationEvent,
+  IslandTopologyConfig,
+  IslandSnapshot,
+} from './island-topology.ts';
+export {
+  lubySequenceValue,
+  computeLubyLegBudget,
+  computeLubyLegTimeout,
+  DEFAULT_DUAL_EMA_CONFIG,
+  computeDualEmaMetrics,
+  DualEmaStallJudge,
+} from './luby-ema-judge.ts';
+export type {
+  DualEmaConfig,
+  DualEmaMetrics,
+} from './luby-ema-judge.ts';
+export {
+  NoveltyRejectionGate,
+  WilcoxonPruner,
+  PatientPruner,
+} from './novelty-wilcoxon.ts';
+export type {
+  NoveltyRejectionGateConfig,
+  NoveltyEvaluationResult,
+  PruneDecision,
+  PairwisePruner,
+  WilcoxonPrunerConfig,
+} from './novelty-wilcoxon.ts';
+export {
+  DEFAULT_MAX_NEGATIVE_ENTRIES,
+  DEFAULT_MAX_SUMMARY_CHARS,
+  DEFAULT_MAX_BRIEF_CHARS,
+  sanitizeNegativeSummary,
+  compareNegativeAttempts,
+  NegativeLedger,
+  buildContrastiveHandoffBrief,
+} from './contrastive-handoff.ts';
+export type {
+  NegativeAttemptOutcome,
+  RephasingRole,
+  NegativeAttemptEntry,
+  NegativeLedgerOptions,
+  ContrastiveHandoffOptions,
+} from './contrastive-handoff.ts';

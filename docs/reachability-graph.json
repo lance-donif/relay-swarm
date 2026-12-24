@@ -92,12 +92,22 @@
       "reason": "package.json script \"mcp\""
     },
     {
+      "file": "tests/asha-tempering.test.ts",
+      "kind": "test",
+      "reason": "Bun test entrypoint"
+    },
+    {
       "file": "tests/codex-hooks.test.ts",
       "kind": "test",
       "reason": "Bun test entrypoint"
     },
     {
       "file": "tests/codex-plugin.test.ts",
+      "kind": "test",
+      "reason": "Bun test entrypoint"
+    },
+    {
+      "file": "tests/contrastive-handoff.test.ts",
       "kind": "test",
       "reason": "Bun test entrypoint"
     },
@@ -112,6 +122,21 @@
       "reason": "Bun test entrypoint"
     },
     {
+      "file": "tests/island-topology.test.ts",
+      "kind": "test",
+      "reason": "Bun test entrypoint"
+    },
+    {
+      "file": "tests/luby-ema-judge.test.ts",
+      "kind": "test",
+      "reason": "Bun test entrypoint"
+    },
+    {
+      "file": "tests/novelty-wilcoxon.test.ts",
+      "kind": "test",
+      "reason": "Bun test entrypoint"
+    },
+    {
       "file": "tests/pbt-fast-check.test.ts",
       "kind": "test",
       "reason": "Bun test entrypoint"
@@ -122,34 +147,44 @@
       "reason": "Bun test entrypoint"
     },
     {
+      "file": "tests/rephasing-archive.test.ts",
+      "kind": "test",
+      "reason": "Bun test entrypoint"
+    },
+    {
+      "file": "tests/scaling-benchmark.test.ts",
+      "kind": "test",
+      "reason": "Bun test entrypoint"
+    },
+    {
       "file": "tests/sidecar.test.ts",
       "kind": "test",
       "reason": "Bun test entrypoint"
     }
   ],
   "summary": {
-    "entrypointCount": 25,
-    "reachableCount": 54,
-    "runtimeReachableCount": 38,
-    "buildOrTestOnlyCount": 16,
-    "edgeCount": 114,
+    "entrypointCount": 32,
+    "reachableCount": 68,
+    "runtimeReachableCount": 44,
+    "buildOrTestOnlyCount": 24,
+    "edgeCount": 136,
     "brokenEdgeCount": 0,
     "cycleCount": 0,
     "src": {
-      "total": 14,
-      "reachable": 14,
+      "total": 20,
+      "reachable": 20,
       "unreachable": []
     },
     "scripts": {
-      "total": 15,
-      "reachable": 14,
+      "total": 16,
+      "reachable": 15,
       "unreachable": [
         "scripts/relay-hook.sh"
       ]
     },
     "tests": {
-      "total": 9,
-      "reachable": 9,
+      "total": 16,
+      "reachable": 16,
       "unreachable": []
     }
   },
@@ -179,21 +214,28 @@
     "skills/relay-swarm/SKILL.md",
     "skills/relay-swarm/references/swarm-scaling.md",
     "src/artifact-store.ts",
+    "src/asha-tempering.ts",
     "src/bee-avatars.ts",
     "src/config.ts",
+    "src/contrastive-handoff.ts",
     "src/dashboard-server.ts",
     "src/dashboard-types.ts",
     "src/dashboard.ts",
     "src/evaluator.ts",
     "src/index.ts",
+    "src/island-topology.ts",
     "src/judge.ts",
     "src/logger.ts",
+    "src/luby-ema-judge.ts",
     "src/mcp-server.ts",
+    "src/novelty-wilcoxon.ts",
+    "src/rephasing-archive.ts",
     "src/scheduler.ts",
     "src/target-generator.ts",
     "src/types.ts"
   ],
   "buildOrTestOnly": [
+    "scripts/benchmark-scaling.ts",
     "scripts/build-agy-plugin.ts",
     "scripts/check-reachability.ts",
     "scripts/verify-dynamic.ts",
@@ -201,14 +243,21 @@
     "scripts/verify-lemmascript.ts",
     "scripts/verify-quint.ts",
     "scripts/verify-z3.ts",
+    "tests/asha-tempering.test.ts",
     "tests/codex-hooks.test.ts",
     "tests/codex-plugin.test.ts",
+    "tests/contrastive-handoff.test.ts",
     "tests/dashboard.test.ts",
     "tests/fixtures/dashboard-fixture.ts",
     "tests/gemini-extension.test.ts",
+    "tests/island-topology.test.ts",
+    "tests/luby-ema-judge.test.ts",
+    "tests/novelty-wilcoxon.test.ts",
     "tests/pbt-fast-check.test.ts",
     "tests/pbt-harness.ts",
     "tests/relay-swarm.test.ts",
+    "tests/rephasing-archive.test.ts",
+    "tests/scaling-benchmark.test.ts",
     "tests/sidecar.test.ts"
   ],
   "reachable": {
@@ -334,6 +383,17 @@
         "rules/AGENTS.md"
       ],
       "entrypointKind": "agy-manifest",
+      "inDegree": 1,
+      "outDegree": 0
+    },
+    "scripts/benchmark-scaling.ts": {
+      "file": "scripts/benchmark-scaling.ts",
+      "depth": 1,
+      "shortestPath": [
+        "tests/scaling-benchmark.test.ts",
+        "scripts/benchmark-scaling.ts"
+      ],
+      "entrypointKind": "test",
       "inDegree": 1,
       "outDegree": 0
     },
@@ -548,6 +608,17 @@
       "inDegree": 7,
       "outDegree": 1
     },
+    "src/asha-tempering.ts": {
+      "file": "src/asha-tempering.ts",
+      "depth": 1,
+      "shortestPath": [
+        "src/index.ts",
+        "src/asha-tempering.ts"
+      ],
+      "entrypointKind": "public-export",
+      "inDegree": 2,
+      "outDegree": 1
+    },
     "src/bee-avatars.ts": {
       "file": "src/bee-avatars.ts",
       "depth": 1,
@@ -568,6 +639,17 @@
       ],
       "entrypointKind": "public-export",
       "inDegree": 3,
+      "outDegree": 1
+    },
+    "src/contrastive-handoff.ts": {
+      "file": "src/contrastive-handoff.ts",
+      "depth": 1,
+      "shortestPath": [
+        "src/index.ts",
+        "src/contrastive-handoff.ts"
+      ],
+      "entrypointKind": "public-export",
+      "inDegree": 2,
       "outDegree": 1
     },
     "src/dashboard-server.ts": {
@@ -622,7 +704,18 @@
       ],
       "entrypointKind": "public-export",
       "inDegree": 3,
-      "outDegree": 13
+      "outDegree": 19
+    },
+    "src/island-topology.ts": {
+      "file": "src/island-topology.ts",
+      "depth": 1,
+      "shortestPath": [
+        "src/index.ts",
+        "src/island-topology.ts"
+      ],
+      "entrypointKind": "public-export",
+      "inDegree": 2,
+      "outDegree": 1
     },
     "src/judge.ts": {
       "file": "src/judge.ts",
@@ -632,7 +725,7 @@
         "src/judge.ts"
       ],
       "entrypointKind": "public-export",
-      "inDegree": 3,
+      "inDegree": 4,
       "outDegree": 2
     },
     "src/logger.ts": {
@@ -646,6 +739,17 @@
       "inDegree": 7,
       "outDegree": 1
     },
+    "src/luby-ema-judge.ts": {
+      "file": "src/luby-ema-judge.ts",
+      "depth": 1,
+      "shortestPath": [
+        "src/index.ts",
+        "src/luby-ema-judge.ts"
+      ],
+      "entrypointKind": "public-export",
+      "inDegree": 2,
+      "outDegree": 2
+    },
     "src/mcp-server.ts": {
       "file": "src/mcp-server.ts",
       "depth": 0,
@@ -655,6 +759,28 @@
       "entrypointKind": "cli",
       "inDegree": 9,
       "outDegree": 8
+    },
+    "src/novelty-wilcoxon.ts": {
+      "file": "src/novelty-wilcoxon.ts",
+      "depth": 1,
+      "shortestPath": [
+        "src/index.ts",
+        "src/novelty-wilcoxon.ts"
+      ],
+      "entrypointKind": "public-export",
+      "inDegree": 2,
+      "outDegree": 1
+    },
+    "src/rephasing-archive.ts": {
+      "file": "src/rephasing-archive.ts",
+      "depth": 1,
+      "shortestPath": [
+        "src/index.ts",
+        "src/rephasing-archive.ts"
+      ],
+      "entrypointKind": "public-export",
+      "inDegree": 2,
+      "outDegree": 1
     },
     "src/scheduler.ts": {
       "file": "src/scheduler.ts",
@@ -686,8 +812,18 @@
         "src/types.ts"
       ],
       "entrypointKind": "public-export",
-      "inDegree": 12,
+      "inDegree": 20,
       "outDegree": 0
+    },
+    "tests/asha-tempering.test.ts": {
+      "file": "tests/asha-tempering.test.ts",
+      "depth": 0,
+      "shortestPath": [
+        "tests/asha-tempering.test.ts"
+      ],
+      "entrypointKind": "test",
+      "inDegree": 0,
+      "outDegree": 1
     },
     "tests/codex-hooks.test.ts": {
       "file": "tests/codex-hooks.test.ts",
@@ -708,6 +844,16 @@
       "entrypointKind": "test",
       "inDegree": 0,
       "outDegree": 7
+    },
+    "tests/contrastive-handoff.test.ts": {
+      "file": "tests/contrastive-handoff.test.ts",
+      "depth": 0,
+      "shortestPath": [
+        "tests/contrastive-handoff.test.ts"
+      ],
+      "entrypointKind": "test",
+      "inDegree": 0,
+      "outDegree": 2
     },
     "tests/dashboard.test.ts": {
       "file": "tests/dashboard.test.ts",
@@ -740,6 +886,36 @@
       "inDegree": 0,
       "outDegree": 0
     },
+    "tests/island-topology.test.ts": {
+      "file": "tests/island-topology.test.ts",
+      "depth": 0,
+      "shortestPath": [
+        "tests/island-topology.test.ts"
+      ],
+      "entrypointKind": "test",
+      "inDegree": 0,
+      "outDegree": 1
+    },
+    "tests/luby-ema-judge.test.ts": {
+      "file": "tests/luby-ema-judge.test.ts",
+      "depth": 0,
+      "shortestPath": [
+        "tests/luby-ema-judge.test.ts"
+      ],
+      "entrypointKind": "test",
+      "inDegree": 0,
+      "outDegree": 2
+    },
+    "tests/novelty-wilcoxon.test.ts": {
+      "file": "tests/novelty-wilcoxon.test.ts",
+      "depth": 0,
+      "shortestPath": [
+        "tests/novelty-wilcoxon.test.ts"
+      ],
+      "entrypointKind": "test",
+      "inDegree": 0,
+      "outDegree": 1
+    },
     "tests/pbt-fast-check.test.ts": {
       "file": "tests/pbt-fast-check.test.ts",
       "depth": 0,
@@ -770,6 +946,26 @@
       "entrypointKind": "test",
       "inDegree": 0,
       "outDegree": 4
+    },
+    "tests/rephasing-archive.test.ts": {
+      "file": "tests/rephasing-archive.test.ts",
+      "depth": 0,
+      "shortestPath": [
+        "tests/rephasing-archive.test.ts"
+      ],
+      "entrypointKind": "test",
+      "inDegree": 0,
+      "outDegree": 1
+    },
+    "tests/scaling-benchmark.test.ts": {
+      "file": "tests/scaling-benchmark.test.ts",
+      "depth": 0,
+      "shortestPath": [
+        "tests/scaling-benchmark.test.ts"
+      ],
+      "entrypointKind": "test",
+      "inDegree": 0,
+      "outDegree": 1
     },
     "tests/sidecar.test.ts": {
       "file": "tests/sidecar.test.ts",
@@ -1000,7 +1196,19 @@
       "specifier": "./types.ts"
     },
     {
+      "from": "src/asha-tempering.ts",
+      "to": "src/types.ts",
+      "kind": "import",
+      "specifier": "./types.ts"
+    },
+    {
       "from": "src/config.ts",
+      "to": "src/types.ts",
+      "kind": "import",
+      "specifier": "./types.ts"
+    },
+    {
+      "from": "src/contrastive-handoff.ts",
       "to": "src/types.ts",
       "kind": "import",
       "specifier": "./types.ts"
@@ -1079,6 +1287,12 @@
     },
     {
       "from": "src/index.ts",
+      "to": "src/asha-tempering.ts",
+      "kind": "export",
+      "specifier": "./asha-tempering.ts"
+    },
+    {
+      "from": "src/index.ts",
       "to": "src/bee-avatars.ts",
       "kind": "export",
       "specifier": "./bee-avatars.ts"
@@ -1088,6 +1302,12 @@
       "to": "src/config.ts",
       "kind": "export",
       "specifier": "./config.ts"
+    },
+    {
+      "from": "src/index.ts",
+      "to": "src/contrastive-handoff.ts",
+      "kind": "export",
+      "specifier": "./contrastive-handoff.ts"
     },
     {
       "from": "src/index.ts",
@@ -1115,6 +1335,12 @@
     },
     {
       "from": "src/index.ts",
+      "to": "src/island-topology.ts",
+      "kind": "export",
+      "specifier": "./island-topology.ts"
+    },
+    {
+      "from": "src/index.ts",
       "to": "src/judge.ts",
       "kind": "export",
       "specifier": "./judge.ts"
@@ -1127,9 +1353,27 @@
     },
     {
       "from": "src/index.ts",
+      "to": "src/luby-ema-judge.ts",
+      "kind": "export",
+      "specifier": "./luby-ema-judge.ts"
+    },
+    {
+      "from": "src/index.ts",
       "to": "src/mcp-server.ts",
       "kind": "export",
       "specifier": "./mcp-server.ts"
+    },
+    {
+      "from": "src/index.ts",
+      "to": "src/novelty-wilcoxon.ts",
+      "kind": "export",
+      "specifier": "./novelty-wilcoxon.ts"
+    },
+    {
+      "from": "src/index.ts",
+      "to": "src/rephasing-archive.ts",
+      "kind": "export",
+      "specifier": "./rephasing-archive.ts"
     },
     {
       "from": "src/index.ts",
@@ -1150,6 +1394,12 @@
       "specifier": "./types.ts"
     },
     {
+      "from": "src/island-topology.ts",
+      "to": "src/types.ts",
+      "kind": "import",
+      "specifier": "./types.ts"
+    },
+    {
       "from": "src/judge.ts",
       "to": "src/evaluator.ts",
       "kind": "import",
@@ -1163,6 +1413,18 @@
     },
     {
       "from": "src/logger.ts",
+      "to": "src/types.ts",
+      "kind": "import",
+      "specifier": "./types.ts"
+    },
+    {
+      "from": "src/luby-ema-judge.ts",
+      "to": "src/judge.ts",
+      "kind": "import",
+      "specifier": "./judge.ts"
+    },
+    {
+      "from": "src/luby-ema-judge.ts",
       "to": "src/types.ts",
       "kind": "import",
       "specifier": "./types.ts"
@@ -1211,6 +1473,18 @@
     },
     {
       "from": "src/mcp-server.ts",
+      "to": "src/types.ts",
+      "kind": "import",
+      "specifier": "./types.ts"
+    },
+    {
+      "from": "src/novelty-wilcoxon.ts",
+      "to": "src/types.ts",
+      "kind": "import",
+      "specifier": "./types.ts"
+    },
+    {
+      "from": "src/rephasing-archive.ts",
       "to": "src/types.ts",
       "kind": "import",
       "specifier": "./types.ts"
@@ -1262,6 +1536,12 @@
       "to": "src/types.ts",
       "kind": "import",
       "specifier": "./types.ts"
+    },
+    {
+      "from": "tests/asha-tempering.test.ts",
+      "to": "src/asha-tempering.ts",
+      "kind": "import",
+      "specifier": "../src/asha-tempering.ts"
     },
     {
       "from": "tests/codex-hooks.test.ts",
@@ -1324,6 +1604,18 @@
       "specifier": "./pbt-harness.ts"
     },
     {
+      "from": "tests/contrastive-handoff.test.ts",
+      "to": "src/contrastive-handoff.ts",
+      "kind": "import",
+      "specifier": "../src/contrastive-handoff.ts"
+    },
+    {
+      "from": "tests/contrastive-handoff.test.ts",
+      "to": "src/types.ts",
+      "kind": "import",
+      "specifier": "../src/types.ts"
+    },
+    {
       "from": "tests/dashboard.test.ts",
       "to": "src/bee-avatars.ts",
       "kind": "import",
@@ -1376,6 +1668,30 @@
       "to": "src/types.ts",
       "kind": "import",
       "specifier": "../../src/types.ts"
+    },
+    {
+      "from": "tests/island-topology.test.ts",
+      "to": "src/island-topology.ts",
+      "kind": "import",
+      "specifier": "../src/island-topology.ts"
+    },
+    {
+      "from": "tests/luby-ema-judge.test.ts",
+      "to": "src/luby-ema-judge.ts",
+      "kind": "import",
+      "specifier": "../src/luby-ema-judge.ts"
+    },
+    {
+      "from": "tests/luby-ema-judge.test.ts",
+      "to": "src/types.ts",
+      "kind": "import",
+      "specifier": "../src/types.ts"
+    },
+    {
+      "from": "tests/novelty-wilcoxon.test.ts",
+      "to": "src/novelty-wilcoxon.ts",
+      "kind": "import",
+      "specifier": "../src/novelty-wilcoxon.ts"
     },
     {
       "from": "tests/pbt-fast-check.test.ts",
@@ -1454,6 +1770,18 @@
       "to": "tests/pbt-harness.ts",
       "kind": "import",
       "specifier": "./pbt-harness.ts"
+    },
+    {
+      "from": "tests/rephasing-archive.test.ts",
+      "to": "src/rephasing-archive.ts",
+      "kind": "import",
+      "specifier": "../src/rephasing-archive.ts"
+    },
+    {
+      "from": "tests/scaling-benchmark.test.ts",
+      "to": "scripts/benchmark-scaling.ts",
+      "kind": "import",
+      "specifier": "../scripts/benchmark-scaling.ts"
     },
     {
       "from": "tests/sidecar.test.ts",

@@ -2391,7 +2391,10 @@ describe('fast-check Matrix 6: active-run.json auto-discovery PBT & stateful mod
       .filter((s) => s.length > 0 && !s.endsWith('.') && !/^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i.test(s)),
   );
 
-  const trailingSlashArb = fc.constantFrom('', '/', '\\', '//', '\\\\');
+  const trailingSlashArb =
+    process.platform === 'win32'
+      ? fc.constantFrom('', '/', '\\', '//', '\\\\')
+      : fc.constantFrom('', '/', '//');
 
   test('Round-trip & normalization conservation for writeActiveRunPointer -> readActiveRunPointer -> resolveActiveDataDir', () => {
     fc.assert(

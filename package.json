@@ -11,6 +11,7 @@
     "lint": "oxlint --config .oxlintrc.json src tests scripts",
     "lint:strict": "oxlint --config .oxlintrc.json --deny-warnings src tests scripts",
     "build:agy": "bun run ./scripts/build-agy-plugin.ts",
+    "benchmark:scaling": "bun run ./scripts/benchmark-scaling.ts",
     "verify:dynamic": "bun run ./scripts/verify-dynamic.ts",
     "verify:quint": "bun run ./scripts/verify-quint.ts",
     "verify:z3": "node ./scripts/verify-z3.ts",
