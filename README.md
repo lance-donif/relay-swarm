@@ -147,7 +147,7 @@ After installation, **review and trust the plugin hooks** before expecting them 
 **Lean staging note:** For isolated validation, copy the repo to a temporary staging directory excluding `.git` and `node_modules`, then run `codex plugin marketplace add <staging-dir>`. The copy retains `docs/references/` and `skills/relay-swarm/references/`; do not delete the original `node_modules` to make the copy.
 
 **Codex launcher and data directory:** Plugin hooks receive `PLUGIN_ROOT` and `PLUGIN_DATA`, but the compatibility `.mcp.json` launcher does not receive `PLUGIN_DATA` automatically. Therefore:
-- `.mcp.json` launches `bun run ./scripts/codex-mcp.mjs` with `cwd: "."`.
+- `.mcp.json` launches `node ./scripts/codex-mcp.mjs` with `cwd: "."`.
 - When `RELAY_SWARM_DATA_DIR` and `PLUGIN_DATA` are both unset, `scripts/codex-mcp.mjs` detects the canonical installed cache layout `<CODEX_HOME>/plugins/cache/<marketplace>/<plugin>/<version>` and derives `PLUGIN_DATA=<CODEX_HOME>/plugins/data/<plugin>-<marketplace>` (for this plugin: `<CODEX_HOME>/plugins/data/relay-swarm-relay-swarm`). MCP and the bundled Codex hooks then share `<dataDir>/active-legs.json` and `<dataDir>/stop.flag`.
 - Outside the canonical cache layout, explicit `RELAY_SWARM_DATA_DIR` or `PLUGIN_DATA` should be supplied; otherwise MCP falls back to `~/.relay-swarm`.
 - State priority is always `RELAY_SWARM_DATA_DIR` > `PLUGIN_DATA` > `~/.relay-swarm`.
@@ -194,7 +194,7 @@ codex
 - **Codex Adapter details**:
   - `.codex-plugin/plugin.json` — Codex compatibility manifest with identity, author/homepage/repository/license, `skills`, `mcpServers`, `hooks`, and `interface` metadata. It is selected after Codex ignores the Antigravity-schema root `plugin.json`.
   - `.agents/plugins/marketplace.json` — repo-level local Codex marketplace pointing at `./`.
-  - `.mcp.json` — cross-platform Bun stdio launcher (`bun run ./scripts/codex-mcp.mjs`, `cwd: "."`) forwarding optional `RELAY_SWARM_DATA_DIR` and `PLUGIN_DATA` names.
+  - `.mcp.json` — cross-platform Node stdio launcher (`node ./scripts/codex-mcp.mjs`, `cwd: "."`) forwarding optional `RELAY_SWARM_DATA_DIR` and `PLUGIN_DATA` names.
   - `hooks/hooks.json` — Codex wire-ready hook declarations with `commandWindows` for native Windows `cmd.exe` execution.
   - `src/evaluator.ts` — `TMPDIR` or `os.tmpdir()` (never hard-coded `/tmp`); POSIX uses `sh -c` with a detached process group; Windows uses `cmd.exe /d /s /c` with outer-quoted raw arguments (keep `evalCommand` Windows-shell-safe without unescaped inner quotes or POSIX-only paths). Timeout/cancellation asynchronously terminates the full process tree (`taskkill /PID <pid> /T /F` with retries/PID verification and direct-kill fallback on Windows; SIGTERM then SIGKILL on POSIX) and does not resolve until cleanup completes. `runIsolatedEval` accepts `AbortSignal`, and Scheduler passes its per-leg signal through.
   - `src/mcp-server.ts` vs `src/scheduler.ts`: the MCP server drives agent-coordinated legs (tracking `ownerConversationId` in active-leg markers, preserving the initial baseline observation in `buildAutoJudgeObservations`, maintaining the `allow_peer_chat` broadcast/`peerMessage` queue, surfacing `baselineKnown: false` on cold start, `costWarning` for caller-reported `costUsd`, and `plasticityWarning` when `totalLegs >= 15`); `RelaySwarmScheduler` drives programmatic parallel worker loops (`mode: "relay" | "fleet"`, `spawnHoldMs`, budget/leg-count guardrails, and per-leg `AbortSignal`).

@@ -6,8 +6,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bun \"${PLUGIN_ROOT}/scripts/codex-hook.mjs\"",
-            "commandWindows": "bun \"%PLUGIN_ROOT%\\scripts\\codex-hook.mjs\"",
+            "command": "node \"${PLUGIN_ROOT}/scripts/codex-hook.mjs\"",
+            "commandWindows": "node \"%PLUGIN_ROOT%\\scripts\\codex-hook.mjs\"",
             "timeout": 15,
             "statusMessage": "Checking Relay Swarm artifact protection"
           }
@@ -19,8 +19,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bun \"${PLUGIN_ROOT}/scripts/codex-hook.mjs\"",
-            "commandWindows": "bun \"%PLUGIN_ROOT%\\scripts\\codex-hook.mjs\"",
+            "command": "node \"${PLUGIN_ROOT}/scripts/codex-hook.mjs\"",
+            "commandWindows": "node \"%PLUGIN_ROOT%\\scripts\\codex-hook.mjs\"",
             "timeout": 15,
             "statusMessage": "Checking active Relay Swarm legs"
           }

@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, test } from './test-compat.ts';
 import {
   DEFAULT_EVAPORATION_RATE,
   DEFAULT_MIGRATION_INTERVAL,

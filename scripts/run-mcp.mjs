@@ -2,12 +2,9 @@
 /**
  * Cross-platform, bash-free MCP launcher for Antigravity (AGY).
  * Sanitizes empty or unexpanded data-dir env vars (${...} / %...%),
- * runs src/mcp-server.ts directly in-process on Bun or Node >= 23.6,
- * re-execs Node 22.6-23.5 with --experimental-strip-types, and falls
- * back to a real Bun executable if Node is < 22.6.
+ * runs src/mcp-server.ts directly in-process on Node >= 23.6, and
+ * re-execs Node 22.6-23.5 with --experimental-strip-types.
  */
-import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -36,44 +33,6 @@ function parseNodeVersion(versionStr = process.versions.node) {
   const minor = Number.parseInt(minorStr, 10);
   if (!Number.isFinite(major) || !Number.isFinite(minor)) return null;
   return { major, minor };
-}
-
-function isExecutableFile(filePath) {
-  try {
-    if (!fs.statSync(filePath).isFile()) return false;
-    if (process.platform === 'win32') return true;
-    fs.accessSync(filePath, fs.constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function findBunBinary(env = process.env, homeDir = os.homedir()) {
-  const candidates = process.platform === 'win32'
-    ? [
-        path.join(homeDir, '.bun', 'bin', 'bun.exe'),
-        path.join(homeDir, '.local', 'bin', 'bun.exe'),
-      ]
-    : [
-        path.join(homeDir, '.bun', 'bin', 'bun'),
-        '/usr/local/bun/bin/bun',
-        path.join(homeDir, '.local', 'bin', 'bun'),
-      ];
-
-  for (const candidate of candidates) {
-    if (isExecutableFile(candidate)) return candidate;
-  }
-
-  const rawPath = env.PATH ?? env.Path ?? '';
-  const exeName = process.platform === 'win32' ? 'bun.exe' : 'bun';
-  for (const entry of rawPath.split(path.delimiter)) {
-    if (!entry) continue;
-    const candidate = path.join(entry, exeName);
-    if (isExecutableFile(candidate)) return candidate;
-  }
-
-  return null;
 }
 
 function runChildAndExit(command, args) {
@@ -112,27 +71,18 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const entrypoint = path.resolve(scriptDir, '..', 'src', 'mcp-server.ts');
 const extraArgs = process.argv.slice(2);
 
-if (typeof globalThis.Bun !== 'undefined') {
+const nodeVer = parseNodeVersion();
+if (nodeVer && (nodeVer.major > 23 || (nodeVer.major === 23 && nodeVer.minor >= 6))) {
   const { startMcpServer } = await import('../src/mcp-server.ts');
   startMcpServer();
+} else if (
+  nodeVer &&
+  ((nodeVer.major === 22 && nodeVer.minor >= 6) || (nodeVer.major === 23 && nodeVer.minor < 6))
+) {
+  runChildAndExit(process.execPath, ['--experimental-strip-types', entrypoint, ...extraArgs]);
 } else {
-  const nodeVer = parseNodeVersion();
-  if (nodeVer && (nodeVer.major > 23 || (nodeVer.major === 23 && nodeVer.minor >= 6))) {
-    const { startMcpServer } = await import('../src/mcp-server.ts');
-    startMcpServer();
-  } else if (
-    nodeVer &&
-    ((nodeVer.major === 22 && nodeVer.minor >= 6) || (nodeVer.major === 23 && nodeVer.minor < 6))
-  ) {
-    runChildAndExit(process.execPath, ['--experimental-strip-types', entrypoint, ...extraArgs]);
-  } else {
-    const bunBin = findBunBinary();
-    if (bunBin) {
-      runChildAndExit(bunBin, ['run', entrypoint, ...extraArgs]);
-    }
-    process.stderr.write(
-      `[relay-swarm-mcp] Error: Node.js ${process.versions.node} cannot run TypeScript directly and no Bun binary was found. Install Bun or upgrade Node.js to >= 22.6 (or >= 23.6 for flag-free TypeScript stripping).\n`,
-    );
-    process.exit(1);
-  }
+  process.stderr.write(
+    `[relay-swarm-mcp] Error: Node.js ${process.versions.node} cannot run TypeScript directly. Upgrade Node.js to >= 22.6 (or >= 23.6 for flag-free TypeScript stripping).\n`,
+  );
+  process.exit(1);
 }

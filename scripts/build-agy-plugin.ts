@@ -1,4 +1,4 @@
-#!/usr/bin/env bun
+#!/usr/bin/env node
 /**
  * Builds a clean, self-contained Antigravity (AGY) plugin staging directory at
  * `dist/agy-plugin/relay-swarm/` using a strict whitelist (no symlinks, no
@@ -412,10 +412,6 @@ export function buildAgyPlugin(options?: BuildAgyPluginOptions): StagingVerifica
 function isMainModule(): boolean {
   try {
     const currentPath = fileURLToPath(import.meta.url);
-    const bunMain = (globalThis as { Bun?: { main?: string } }).Bun?.main;
-    if (bunMain && path.resolve(bunMain) === path.resolve(currentPath)) {
-      return true;
-    }
     return Boolean(process.argv[1] && path.resolve(process.argv[1]) === path.resolve(currentPath));
   } catch {
     return false;

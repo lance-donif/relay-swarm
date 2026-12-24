@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, runSync, test, which } from './test-compat.ts';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -56,7 +56,7 @@ function resolveBashExecutable(): string {
   const addRoot = (candidate: string | undefined): void => {
     if (candidate) roots.add(path.resolve(candidate));
   };
-  const git = Bun.which('git');
+  const git = which('git');
   if (git) {
     const gitDir = path.dirname(git);
     addRoot(path.basename(gitDir).toLowerCase() === 'cmd' ? path.dirname(gitDir) : gitDir);
@@ -71,7 +71,7 @@ function resolveBashExecutable(): string {
     for (const rel of ['bin/bash.exe', 'usr/bin/bash.exe']) {
       const exe = path.join(root, rel);
       if (!fs.existsSync(exe)) continue;
-      const probe = Bun.spawnSync(
+      const probe = runSync(
         [exe, '--noprofile', '--norc', '-c', '[[ -n $BASH_VERSION && $OSTYPE == msys* ]] && echo GIT_BASH_OK'],
         { timeout: 10_000 },
       );

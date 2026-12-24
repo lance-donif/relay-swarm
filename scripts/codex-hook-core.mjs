@@ -20,11 +20,16 @@ function readEnv(env, name) {
   return undefined;
 }
 
+const UNEXPANDED_ENV_VAR_RE = /\$\{[^}]+\}|%[^%]+%/;
+
 export function resolveHookDataDir(env = process.env, homeDir = os.homedir()) {
   for (const name of ['RELAY_SWARM_DATA_DIR', 'PLUGIN_DATA']) {
     const value = readEnv(env, name);
-    if (typeof value === 'string' && value.trim().length > 0) {
-      return path.resolve(value.trim());
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (trimmed.length > 0 && !UNEXPANDED_ENV_VAR_RE.test(trimmed)) {
+        return path.resolve(trimmed);
+      }
     }
   }
   return path.resolve(homeDir, '.relay-swarm');

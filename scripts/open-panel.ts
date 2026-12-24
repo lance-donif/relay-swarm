@@ -1,4 +1,4 @@
-#!/usr/bin/env bun
+#!/usr/bin/env node
 /**
  * Minimal CLI to write a standalone Relay Swarm dashboard HTML file or start
  * the live loopback HTTP + SSE dashboard server.

@@ -497,6 +497,7 @@ function invokeCliPrompt(
     const child = spawn(command, args, {
       stdio: ["pipe", "pipe", "pipe"],
       detached: process.platform !== "win32",
+      windowsHide: true,
       ...(spawnEnv ? { env: spawnEnv } : {}),
     });
 

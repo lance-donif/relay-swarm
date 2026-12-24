@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, runSync, test, which } from './test-compat.ts';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -40,7 +40,7 @@ import {
   type Rng,
 } from './pbt-harness.ts';
 
-const PLUGIN_ROOT = path.resolve(import.meta.dir, '..');
+const PLUGIN_ROOT = path.resolve(import.meta.dirname, '..');
 const RUN_MCP_SH = path.join(PLUGIN_ROOT, 'scripts', 'run-mcp.sh');
 
 // Resolve only a runtime-verified Git for Windows Bash; never use System32\bash.exe.
@@ -54,7 +54,7 @@ function bashExecutable(): string {
   const addRoot = (candidate: string | undefined): void => {
     if (candidate) roots.add(path.resolve(candidate));
   };
-  const git = Bun.which('git');
+  const git = which('git');
   if (git) {
     const gitDir = path.dirname(git);
     addRoot(path.basename(gitDir).toLowerCase() === 'cmd' ? path.dirname(gitDir) : gitDir);
@@ -79,7 +79,7 @@ function bashExecutable(): string {
     'HKCU\\Software\\GitForWindows',
   ]) {
     try {
-      const result = Bun.spawnSync(['reg.exe', 'query', key, '/v', 'InstallPath'], { timeout: 3_000 });
+      const result = runSync(['reg.exe', 'query', key, '/v', 'InstallPath'], { timeout: 3_000 });
       const match = result.stdout?.toString().match(/InstallPath\s+REG_SZ\s+(.+)\s*$/im);
       if (result.success && match?.[1]) addRoot(match[1].trim());
     } catch { /* Registry lookup is optional; continue with PATH and standard locations. */ }
@@ -91,7 +91,7 @@ function bashExecutable(): string {
       const exe = path.join(root, relative);
       if (!fs.existsSync(exe)) continue;
       try {
-        const probe = Bun.spawnSync(
+        const probe = runSync(
           [exe, '--noprofile', '--norc', '-c',
             '[[ -n $BASH_VERSION && $OSTYPE == msys* ]] && printf "GIT_BASH_OK:%s:%s" "$BASH_VERSION" "$OSTYPE"'],
           { timeout: 10_000 },
@@ -1565,7 +1565,7 @@ describe('Round 2 Additions', () => {
     fs.writeFileSync(scriptCopy, patchedScript, 'utf8');
     fs.chmodSync(scriptCopy, 0o755);
 
-    const res = Bun.spawnSync([bashExecutable(), scriptCopy], {
+    const res = runSync([bashExecutable(), scriptCopy], {
       env: {
         PATH: `${mockBin}:/usr/bin:/bin`,
         HOME: mockDir,
@@ -1872,7 +1872,7 @@ describe('Rounds 1–8 Capabilities', () => {
     );
 
     const runHook = (args: string[], payload: Record<string, unknown>, env?: Record<string, string>) => {
-      const res = Bun.spawnSync([process.execPath, RELAY_HOOK_MJS, ...args], {
+      const res = runSync([process.execPath, RELAY_HOOK_MJS, ...args], {
         stdin: Buffer.from(JSON.stringify(payload), 'utf8'),
         stdout: 'pipe',
         stderr: 'pipe',
@@ -2069,7 +2069,7 @@ describe('Rounds 1–8 Capabilities', () => {
       for (const [k, v] of Object.entries(env)) {
         if (v === undefined) delete childEnv[k];
       }
-      const res = Bun.spawnSync([process.execPath, RELAY_HOOK_MJS, ...args], {
+      const res = runSync([process.execPath, RELAY_HOOK_MJS, ...args], {
         stdin: Buffer.from(rawStdin, 'utf8'),
         stdout: 'pipe',
         stderr: 'pipe',
@@ -2236,7 +2236,7 @@ describe('Rounds 1–8 Capabilities', () => {
         if (v === undefined) delete childEnv[k];
         else childEnv[k] = v;
       }
-      const res = Bun.spawnSync([process.execPath, RELAY_HOOK_MJS, ...args], {
+      const res = runSync([process.execPath, RELAY_HOOK_MJS, ...args], {
         stdin: Buffer.from(JSON.stringify(payload), 'utf8'),
         stdout: 'pipe',
         stderr: 'pipe',

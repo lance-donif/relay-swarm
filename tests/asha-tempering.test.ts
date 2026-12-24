@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, test } from './test-compat.ts';
 import {
   AshaTaperScheduler,
   ParallelTemperingLadder,

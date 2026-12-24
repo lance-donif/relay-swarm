@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, runSync, test } from './test-compat.ts';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -56,7 +56,7 @@ import {
   verifyStagingBundle,
 } from '../scripts/build-agy-plugin.ts';
 
-const PLUGIN_ROOT = path.resolve(import.meta.dir, '..');
+const PLUGIN_ROOT = path.resolve(import.meta.dirname, '..');
 const RELAY_HOOK_MJS = path.join(PLUGIN_ROOT, 'scripts', 'relay-hook.mjs');
 
 const tempDirs: string[] = [];
@@ -141,7 +141,7 @@ function runRelayHook(
     else childEnv[k] = v;
   }
   const raw = typeof payload === 'string' ? payload : JSON.stringify(payload);
-  const res = Bun.spawnSync([process.execPath, RELAY_HOOK_MJS, ...args], {
+  const res = runSync([process.execPath, RELAY_HOOK_MJS, ...args], {
     stdin: Buffer.from(raw, 'utf8'),
     stdout: 'pipe',
     stderr: 'pipe',
@@ -824,11 +824,14 @@ describe('fast-check Matrix 2: fc.commands() stateful reference models', () => {
   }
 
   class PublishCmd implements fc.Command<StoreModel, StoreReal> {
-    constructor(
-      readonly score: number,
-      readonly content: string,
-      readonly workerId: number,
-    ) {}
+    readonly score: number;
+    readonly content: string;
+    readonly workerId: number;
+    constructor(score: number, content: string, workerId: number) {
+      this.score = score;
+      this.content = content;
+      this.workerId = workerId;
+    }
     check() {
       return true;
     }
@@ -859,7 +862,10 @@ describe('fast-check Matrix 2: fc.commands() stateful reference models', () => {
   }
 
   class PruneCmd implements fc.Command<StoreModel, StoreReal> {
-    constructor(readonly keep: number) {}
+    readonly keep: number;
+    constructor(keep: number) {
+      this.keep = keep;
+    }
     check(m: Readonly<StoreModel>) {
       return m.entries.length > 0 && !m.corrupted;
     }
@@ -884,7 +890,10 @@ describe('fast-check Matrix 2: fc.commands() stateful reference models', () => {
   }
 
   class CorruptPoolCmd implements fc.Command<StoreModel, StoreReal> {
-    constructor(readonly mode: 'truncate' | 'bad_json' | 'bad_null_item' | 'bad_nan_score' | 'bad_empty_id') {}
+    readonly mode: 'truncate' | 'bad_json' | 'bad_null_item' | 'bad_nan_score' | 'bad_empty_id';
+    constructor(mode: 'truncate' | 'bad_json' | 'bad_null_item' | 'bad_nan_score' | 'bad_empty_id') {
+      this.mode = mode;
+    }
     check(m: Readonly<StoreModel>) {
       return m.backupEntries !== null && fs.existsSync(getStorePoolBackupPath(m.entries.length >= 0 ? '' : ''));
     }
@@ -2097,16 +2106,12 @@ describe('Phase 2: new invariant PBT, differential & stateful tests', () => {
     expect(schedRes.legs[0]?.improved).toBe(false);
 
     const mcpTmp = makeTempDir('fc-p2-mcp-tools-');
-    const proc = Bun.spawn([process.execPath, path.join(PLUGIN_ROOT, 'src', 'mcp-server.ts')], {
-      stdin: 'pipe',
-      stdout: 'pipe',
-      stderr: 'pipe',
+    const procRes = runSync([process.execPath, path.join(PLUGIN_ROOT, 'src', 'mcp-server.ts')], {
+      stdin: `${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })}\n`,
       env: { ...process.env, RELAY_SWARM_DATA_DIR: mcpTmp },
+      timeout: 15_000,
     });
-    proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })}\n`);
-    proc.stdin.end();
-    const stdout = await new Response(proc.stdout).text();
-    await proc.exited;
+    const stdout = procRes.stdout.toString('utf8');
     const msg = JSON.parse(stdout.trim()) as {
       result: { tools: Array<{ name: string; inputSchema: { properties: Record<string, { properties?: Record<string, unknown> }> } }> };
     };
@@ -2817,7 +2822,10 @@ describe('fast-check Matrix 6: active-run.json auto-discovery PBT & stateful mod
     }
 
     class InitCommand implements fc.AsyncCommand<ActiveRunModel, ActiveRunReal> {
-      constructor(private readonly slot: DirSlot) {}
+      private readonly slot: DirSlot;
+      constructor(slot: DirSlot) {
+        this.slot = slot;
+      }
       check(): boolean {
         return true;
       }
@@ -2883,7 +2891,10 @@ describe('fast-check Matrix 6: active-run.json auto-discovery PBT & stateful mod
     }
 
     class TouchDefaultStateLaterCommand implements fc.AsyncCommand<ActiveRunModel, ActiveRunReal> {
-      constructor(private readonly kind: DefaultStateKind) {}
+      private readonly kind: DefaultStateKind;
+      constructor(kind: DefaultStateKind) {
+        this.kind = kind;
+      }
       check(): boolean {
         return true;
       }
@@ -2929,7 +2940,10 @@ describe('fast-check Matrix 6: active-run.json auto-discovery PBT & stateful mod
     }
 
     class DeleteCustomDirCommand implements fc.AsyncCommand<ActiveRunModel, ActiveRunReal> {
-      constructor(private readonly target: CustomSlot) {}
+      private readonly target: CustomSlot;
+      constructor(target: CustomSlot) {
+        this.target = target;
+      }
       check(): boolean {
         return true;
       }
@@ -2945,7 +2959,10 @@ describe('fast-check Matrix 6: active-run.json auto-discovery PBT & stateful mod
     }
 
     class RestoreCustomDirCommand implements fc.AsyncCommand<ActiveRunModel, ActiveRunReal> {
-      constructor(private readonly target: CustomSlot) {}
+      private readonly target: CustomSlot;
+      constructor(target: CustomSlot) {
+        this.target = target;
+      }
       check(): boolean {
         return true;
       }
@@ -2961,7 +2978,10 @@ describe('fast-check Matrix 6: active-run.json auto-discovery PBT & stateful mod
     }
 
     class WriteCorruptPointerCommand implements fc.AsyncCommand<ActiveRunModel, ActiveRunReal> {
-      constructor(private readonly raw: string) {}
+      private readonly raw: string;
+      constructor(raw: string) {
+        this.raw = raw;
+      }
       check(): boolean {
         return true;
       }

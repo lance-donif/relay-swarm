@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, test } from './test-compat.ts';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -35,9 +35,13 @@ interface SidecarMainModule {
     env?: Record<string, string | undefined>,
     homeDir?: string,
   ) => string;
+  startParentExitWatchdog: (
+    onParentExit: () => void,
+    options?: { parentPid?: number; intervalMs?: number; checkAlive?: (pid: number) => boolean },
+  ) => () => void;
 }
 
-const REPO_ROOT = path.resolve(import.meta.dir, '..');
+const REPO_ROOT = path.resolve(import.meta.dirname, '..');
 const SIDECAR_DIR = path.join(REPO_ROOT, 'sidecars', 'relay_board');
 const SIDECAR_JSON_PATH = path.join(SIDECAR_DIR, 'sidecar.json');
 const SIDECAR_PKG_PATH = path.join(SIDECAR_DIR, 'package.json');
@@ -48,6 +52,7 @@ const {
   PLUGIN_NAME,
   SIDECAR_CSP,
   buildHealthzPayload,
+  startParentExitWatchdog,
   resolveCoordinatorConversationId,
   resolveRelayDataDir,
 } = (await import(pathToFileURL(SIDECAR_MAIN_PATH).href)) as SidecarMainModule;
@@ -540,6 +545,30 @@ describe('custom dataDir auto-discovery (active-run.json)', () => {
       tracker.close();
       fs.rmSync(defaultDir, { recursive: true, force: true });
       fs.rmSync(customDir, { recursive: true, force: true });
+    }
+  });
+
+  test('startParentExitWatchdog invokes shutdown once when parent PID exits', async () => {
+    let alive = true;
+    let exitCalls = 0;
+    const stop = startParentExitWatchdog(
+      () => {
+        exitCalls += 1;
+      },
+      {
+        parentPid: 999999,
+        intervalMs: 15,
+        checkAlive: () => alive,
+      },
+    );
+    try {
+      await new Promise((r) => setTimeout(r, 40));
+      expect(exitCalls).toBe(0);
+      alive = false;
+      await new Promise((r) => setTimeout(r, 60));
+      expect(exitCalls).toBe(1);
+    } finally {
+      stop();
     }
   });
 });

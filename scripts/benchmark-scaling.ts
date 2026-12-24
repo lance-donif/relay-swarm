@@ -1,4 +1,4 @@
-#!/usr/bin/env bun
+#!/usr/bin/env node
 
 /**
  * Zero-dependency, deterministic Paradigm Scaling Law & Deceptive Multi-Basin
@@ -918,7 +918,7 @@ function formatTextReport(report: BenchmarkReport): string {
 }
 
 if (import.meta.main) {
-  const options = parseCliArgs(Bun.argv.slice(2));
+  const options = parseCliArgs(process.argv.slice(2));
   const report = runBenchmark(options.seed);
   if (options.json) {
     console.log(JSON.stringify(report, null, 2));

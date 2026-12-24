@@ -158,6 +158,33 @@ export function buildHealthzPayload(tracker, fallbackDataDir) {
   };
 }
 
+export function isPidAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+export function startParentExitWatchdog(
+  onParentExit,
+  { parentPid = process.ppid, intervalMs = 5000, checkAlive = isPidAlive } = {},
+) {
+  if (!Number.isSafeInteger(parentPid) || parentPid <= 1) {
+    return () => {};
+  }
+  const timer = setInterval(() => {
+    if (!checkAlive(parentPid)) {
+      clearInterval(timer);
+      onParentExit();
+    }
+  }, intervalMs);
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
+
 export async function startRelayBoardSidecar() {
   const { SidecarApp, Response } = await import('sidecar_sdk');
   const defaultDataDir = resolveRelayDataDir(process.env, homedir());
@@ -255,14 +282,18 @@ export async function startRelayBoardSidecar() {
   await app.run();
 
   let shuttingDown = false;
+  let stopParentWatchdog = () => {};
   const shutdown = () => {
     if (shuttingDown) return;
     shuttingDown = true;
+    stopParentWatchdog();
     tracker.close();
     void app.close().finally(() => {
       process.exit(0);
     });
   };
+
+  stopParentWatchdog = startParentExitWatchdog(shutdown);
 
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);

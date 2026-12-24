@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, runSync, test, which } from './test-compat.ts';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -24,7 +24,7 @@ import {
 } from '../src/evaluator.ts';
 import { assertProperty } from './pbt-harness.ts';
 
-const PLUGIN_ROOT = path.resolve(import.meta.dir, '..');
+const PLUGIN_ROOT = path.resolve(import.meta.dirname, '..');
 const SERVER_ENTRY = path.join(PLUGIN_ROOT, 'src', 'mcp-server.ts');
 const CODEX_MCP_LAUNCHER = path.join(PLUGIN_ROOT, 'scripts', 'codex-mcp.mjs');
 const PBT_SEED = 0x5eeda11;
@@ -353,10 +353,10 @@ async function waitForFiles(paths: string[], timeoutMs: number): Promise<boolean
 }
 
 function getNodeTypeScriptArgs(): { node: string; args: string[] } | null {
-  const node = Bun.which('node');
+  const node = which('node');
   if (!node) return null;
   try {
-    const version = Bun.spawnSync([node, '-p', 'process.versions.node']).stdout.toString().trim();
+    const version = runSync([node, '-p', 'process.versions.node']).stdout.toString().trim();
     const [majorStr, minorStr] = version.split('.');
     const major = Number(majorStr);
     const minor = Number(minorStr);
@@ -483,20 +483,20 @@ describe('Codex plugin contract', () => {
     expect(entry.category).toBe(codexManifest.interface.category);
   });
 
-  test('uses a cross-platform Bun stdio MCP launcher without unexpanded legacy placeholders', () => {
+  test('uses a cross-platform Node stdio MCP launcher without unexpanded legacy placeholders', () => {
     const codexManifest = readJsonFile(path.join(PLUGIN_ROOT, '.codex-plugin', 'plugin.json'));
     const mcpConfig = readJsonFile(path.join(PLUGIN_ROOT, '.mcp.json'));
     const server = mcpConfig.mcpServers.relay_swarm;
 
     expect(Object.keys(mcpConfig.mcpServers)).toEqual(['relay_swarm']);
-    expect(server.command).toBe('bun');
+    expect(server.command).toBe('node');
     expect(server.command.toLowerCase()).not.toMatch(/^(bash|sh|cmd|powershell|pwsh)(\.exe)?$/);
-    expect(server.args).toEqual(['run', './scripts/codex-mcp.mjs']);
+    expect(server.args).toEqual(['./scripts/codex-mcp.mjs']);
     expect(server.args.join(' ')).not.toMatch(/\b(bash|sh|cmd|powershell|pwsh)\b/i);
     expect(server.cwd).toBe('.');
     expect(path.resolve(PLUGIN_ROOT, server.cwd)).toBe(path.resolve(PLUGIN_ROOT));
-    expect(fs.statSync(path.resolve(PLUGIN_ROOT, server.args[1])).isFile()).toBe(true);
-    expect(path.resolve(PLUGIN_ROOT, server.args[1])).toBe(path.resolve(CODEX_MCP_LAUNCHER));
+    expect(fs.statSync(path.resolve(PLUGIN_ROOT, server.args[0])).isFile()).toBe(true);
+    expect(path.resolve(PLUGIN_ROOT, server.args[0])).toBe(path.resolve(CODEX_MCP_LAUNCHER));
     expect(server.env).toBeUndefined();
     expect(server.env_vars).toEqual(['RELAY_SWARM_DATA_DIR', 'PLUGIN_DATA']);
     expect(JSON.stringify(server)).not.toContain('${');
@@ -509,7 +509,7 @@ describe('Codex MCP server integration', () => {
     const base = createTempDir('rs-codex-data-priority-');
     const relayDir = path.join(base, 'relay-data');
     const pluginDataDir = path.join(base, 'plugin-data');
-    const session = spawnMcpSession(Bun.which('bun') ?? 'bun', ['run', './src/mcp-server.ts'], {
+    const session = spawnMcpSession(process.execPath, ['./src/mcp-server.ts'], {
       cwd: PLUGIN_ROOT,
       env: readChildEnvironment({
         RELAY_SWARM_DATA_DIR: relayDir,
@@ -534,7 +534,7 @@ describe('Codex MCP server integration', () => {
   test('falls back to PLUGIN_DATA when RELAY_SWARM_DATA_DIR is absent', async () => {
     const base = createTempDir('rs-codex-plugin-data-');
     const pluginDataDir = path.join(base, 'plugin-data');
-    const session = spawnMcpSession(Bun.which('bun') ?? 'bun', ['run', './src/mcp-server.ts'], {
+    const session = spawnMcpSession(process.execPath, ['./src/mcp-server.ts'], {
       cwd: PLUGIN_ROOT,
       env: readChildEnvironment({ PLUGIN_DATA: pluginDataDir }),
     });
@@ -554,7 +554,7 @@ describe('Codex MCP server integration', () => {
   test('falls back to <home>/.relay-swarm when both host data variables are absent', async () => {
     const fakeHome = createTempDir('rs-codex-fake-home-');
     const expectedDir = path.join(fakeHome, '.relay-swarm');
-    const session = spawnMcpSession(Bun.which('bun') ?? 'bun', ['run', './src/mcp-server.ts'], {
+    const session = spawnMcpSession(process.execPath, ['./src/mcp-server.ts'], {
       cwd: PLUGIN_ROOT,
       env: readChildEnvironment({
         HOME: fakeHome,
@@ -579,7 +579,7 @@ describe('Codex MCP server integration', () => {
   test('runs as a direct entrypoint under Bun from a foreign working directory', async () => {
     const foreignCwd = createTempDir('rs-codex-foreign-cwd-');
     const bunDataDir = path.join(foreignCwd, 'bun-data');
-    const bunSession = spawnMcpSession(Bun.which('bun') ?? 'bun', ['run', SERVER_ENTRY], {
+    const bunSession = spawnMcpSession(process.execPath, [SERVER_ENTRY], {
       cwd: foreignCwd,
       env: readChildEnvironment({ RELAY_SWARM_DATA_DIR: bunDataDir }),
     });
@@ -624,6 +624,16 @@ describe('Codex MCP server integration', () => {
     );
     expect(launcher.deriveCodexPluginDataDir(PLUGIN_ROOT)).toBeNull();
     expect(launcher.deriveCodexPluginDataDir(path.join(codexHome, 'plugins', 'other', 'relay-swarm', 'relay-swarm', '0.1.0'))).toBeNull();
+
+    const dirtyEnv: Record<string, string | undefined> = {
+      RELAY_SWARM_DATA_DIR: '%PLUGIN_DATA%',
+      PLUGIN_DATA: '${PLUGIN_DATA}',
+      OTHER: 'keep-me',
+    };
+    (launcher as unknown as { sanitizeDataDirEnv: (e: Record<string, string | undefined>) => void }).sanitizeDataDirEnv(dirtyEnv);
+    expect(dirtyEnv.RELAY_SWARM_DATA_DIR).toBeUndefined();
+    expect(dirtyEnv.PLUGIN_DATA).toBeUndefined();
+    expect(dirtyEnv.OTHER).toBe('keep-me');
   });
 });
 
@@ -695,7 +705,7 @@ describe('Cross-platform Windows evaluation and default stall judge', () => {
     const seedDir = createTempDir('rs-codex-e2e-seed-');
     fs.writeFileSync(path.join(seedDir, 'score.txt'), '10\n', 'utf8');
     const evalCommand = platformEvalCommand('s * 2 - 42.5');
-    const session = spawnMcpSession(Bun.which('bun') ?? 'bun', ['run', './src/mcp-server.ts'], {
+    const session = spawnMcpSession(process.execPath, ['./src/mcp-server.ts'], {
       cwd: PLUGIN_ROOT,
       env: readChildEnvironment({ RELAY_SWARM_DATA_DIR: dataDir }),
     });
@@ -782,7 +792,7 @@ describe('Cross-platform Windows evaluation and default stall judge', () => {
     fs.writeFileSync(path.join(seedDir, 'params.txt'), seedContent, 'utf8');
     const evalCommand =
       'node -e "const fs=require(\'fs\');const t=fs.readFileSync(\'params.txt\',\'utf8\');console.log(\'SCORE=\' + (/learningRate: [0-9.]+/.test(t) ? 10 : 0));"';
-    const session = spawnMcpSession(Bun.which('bun') ?? 'bun', ['run', './src/mcp-server.ts'], {
+    const session = spawnMcpSession(process.execPath, ['./src/mcp-server.ts'], {
       cwd: PLUGIN_ROOT,
       env: readChildEnvironment({ RELAY_SWARM_DATA_DIR: dataDir }),
     });
@@ -840,7 +850,7 @@ describe('Cross-platform Windows evaluation and default stall judge', () => {
     fs.writeFileSync(path.join(seedDir, 'score.txt'), '10\n', 'utf8');
     const evalCommand =
       'node -e "const fs=require(\'fs\'); const s=Number(fs.readFileSync(\'score.txt\',\'utf8\').trim()); console.log(\'SCORE=\' + s);"';
-    const session = spawnMcpSession(Bun.which('bun') ?? 'bun', ['run', './src/mcp-server.ts'], {
+    const session = spawnMcpSession(process.execPath, ['./src/mcp-server.ts'], {
       cwd: PLUGIN_ROOT,
       env: readChildEnvironment({ RELAY_SWARM_DATA_DIR: dataDir }),
     });
@@ -912,7 +922,7 @@ describe('Cross-platform Windows evaluation and default stall judge', () => {
     const dataDir = createTempDir('rs-codex-eval-timeout-');
     const seedDir = createTempDir('rs-codex-eval-timeout-seed-');
     fs.writeFileSync(path.join(seedDir, 'score.txt'), '10\n', 'utf8');
-    const session = spawnMcpSession(Bun.which('bun') ?? 'bun', ['run', './src/mcp-server.ts'], {
+    const session = spawnMcpSession(process.execPath, ['./src/mcp-server.ts'], {
       cwd: PLUGIN_ROOT,
       env: readChildEnvironment({ RELAY_SWARM_DATA_DIR: dataDir }),
     });
@@ -962,7 +972,7 @@ describe('Cross-platform Windows evaluation and default stall judge', () => {
     fs.writeFileSync(path.join(seedDir, 'mode.txt'), 'ok\n', 'utf8');
     const evalCommand =
       'node -e "const fs=require(\'fs\');const m=fs.readFileSync(\'mode.txt\',\'utf8\').trim();if(m===\'exit\')process.exit(7);if(m===\'timeout\'){setInterval(()=>{},1000);}else{console.log(\'SCORE=55\');}"';
-    const session = spawnMcpSession(Bun.which('bun') ?? 'bun', ['run', './src/mcp-server.ts'], {
+    const session = spawnMcpSession(process.execPath, ['./src/mcp-server.ts'], {
       cwd: PLUGIN_ROOT,
       env: readChildEnvironment({ RELAY_SWARM_DATA_DIR: dataDir }),
     });
@@ -1061,7 +1071,7 @@ describe('Cross-platform Windows evaluation and default stall judge', () => {
     );
 
     const quote = (value: string): string => `"${value.replaceAll('"', '')}"`;
-    const nodeBin = Bun.which('node') ?? process.execPath;
+    const nodeBin = which('node') ?? process.execPath;
     const evalCommand = [nodeBin, parentScript, leafScript, parentPidFile, leafPidFile, heartbeat, ready]
       .map(quote)
       .join(' ');
@@ -1145,7 +1155,7 @@ describe('Cross-platform Windows evaluation and default stall judge', () => {
       'utf8',
     );
     const quote = (value: string): string => `"${value.replaceAll('"', '')}"`;
-    const nodeBin = Bun.which('node') ?? process.execPath;
+    const nodeBin = which('node') ?? process.execPath;
     const evalCommand = [nodeBin, parentScript, leafScript, parentPidFile, leafPidFile, heartbeat, ready]
       .map(quote)
       .join(' ');

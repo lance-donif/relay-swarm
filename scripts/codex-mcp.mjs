@@ -1,6 +1,26 @@
+#!/usr/bin/env node
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+
+const UNEXPANDED_VAR_RE = /\$\{[^}]+\}|%[^%]+%/;
+const DATA_DIR_ENV_KEYS = new Set(['RELAY_SWARM_DATA_DIR', 'PLUGIN_DATA']);
+
+export function sanitizeDataDirEnv(env = process.env) {
+  for (const key of Object.keys(env)) {
+    if (!DATA_DIR_ENV_KEYS.has(key.toUpperCase())) continue;
+    const value = env[key];
+    if (typeof value !== 'string') {
+      delete env[key];
+      continue;
+    }
+    const trimmed = value.trim();
+    if (trimmed.length === 0 || UNEXPANDED_VAR_RE.test(trimmed)) {
+      delete env[key];
+    }
+  }
+}
 
 function hasNonEmptyEnv(name) {
   const value = process.env[name];
@@ -34,13 +54,47 @@ export function deriveCodexPluginDataDir(pluginRoot) {
   return path.join(codexHome, 'plugins', 'data', `${pluginName}-${marketplaceName}`);
 }
 
+function parseNodeVersion(versionStr = process.versions.node) {
+  const [majorStr = '0', minorStr = '0'] = String(versionStr).split('.');
+  const major = Number.parseInt(majorStr, 10);
+  const minor = Number.parseInt(minorStr, 10);
+  if (!Number.isFinite(major) || !Number.isFinite(minor)) return null;
+  return { major, minor };
+}
+
+function runChildAndExit(command, args) {
+  const child = spawn(command, args, {
+    stdio: 'inherit',
+    windowsHide: true,
+    env: process.env,
+  });
+
+  const forwardSignal = (signal) => {
+    try {
+      if (!child.killed) child.kill(signal);
+    } catch {
+      // Child already exited.
+    }
+  };
+  process.on('SIGINT', () => forwardSignal('SIGINT'));
+  process.on('SIGTERM', () => forwardSignal('SIGTERM'));
+
+  child.on('error', (err) => {
+    process.stderr.write(`[relay-swarm-codex-mcp] Failed to launch ${command}: ${err.message}\n`);
+    process.exit(1);
+  });
+
+  child.on('close', (code, signal) => {
+    if (signal) {
+      process.exit(1);
+    }
+    process.exit(code ?? 0);
+  });
+}
+
 function isDirectExecution() {
   try {
     const modulePath = fileURLToPath(import.meta.url);
-    const bunMain = globalThis.Bun?.main;
-    if (bunMain && (bunMain === import.meta.url || path.resolve(bunMain) === path.resolve(modulePath))) {
-      return true;
-    }
     if (!process.argv[1]) return false;
     return path.resolve(process.argv[1]).toLowerCase() === path.resolve(modulePath).toLowerCase();
   } catch {
@@ -49,6 +103,8 @@ function isDirectExecution() {
 }
 
 if (isDirectExecution()) {
+  sanitizeDataDirEnv(process.env);
+
   const scriptDir = path.dirname(fileURLToPath(import.meta.url));
   const pluginRoot = path.resolve(scriptDir, '..');
   if (!hasNonEmptyEnv('RELAY_SWARM_DATA_DIR') && !hasNonEmptyEnv('PLUGIN_DATA')) {
@@ -58,6 +114,23 @@ if (isDirectExecution()) {
       process.env.PLUGIN_DATA = derived;
     }
   }
-  const { startMcpServer } = await import('../src/mcp-server.ts');
-  startMcpServer();
+
+  const entrypoint = path.resolve(pluginRoot, 'src', 'mcp-server.ts');
+  const extraArgs = process.argv.slice(2);
+
+  const nodeVer = parseNodeVersion();
+  if (nodeVer && (nodeVer.major > 23 || (nodeVer.major === 23 && nodeVer.minor >= 6))) {
+    const { startMcpServer } = await import('../src/mcp-server.ts');
+    startMcpServer();
+  } else if (
+    nodeVer &&
+    ((nodeVer.major === 22 && nodeVer.minor >= 6) || (nodeVer.major === 23 && nodeVer.minor < 6))
+  ) {
+    runChildAndExit(process.execPath, ['--experimental-strip-types', entrypoint, ...extraArgs]);
+  } else {
+    process.stderr.write(
+      `[relay-swarm-codex-mcp] Error: Node.js ${process.versions.node} cannot run TypeScript directly. Upgrade Node.js to >= 22.6 (or >= 23.6 for flag-free TypeScript stripping).\n`,
+    );
+    process.exit(1);
+  }
 }

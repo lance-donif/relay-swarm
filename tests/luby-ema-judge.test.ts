@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test } from "./test-compat.ts";
 import {
   DEFAULT_DUAL_EMA_CONFIG,
   DualEmaStallJudge,

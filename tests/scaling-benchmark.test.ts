@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, runSync, test } from "./test-compat.ts";
 import {
   DEFAULT_LANDSCAPE_CONFIG,
   DEFAULT_SCALING_PARAMS,
@@ -139,12 +139,11 @@ describe("Deceptive Multi-Basin Simulator", () => {
   });
 
   test("CLI --seed 42 --json emits valid deterministic JSON report", async () => {
-    const proc = Bun.spawn(["bun", "./scripts/benchmark-scaling.ts", "--seed", "42", "--json"], {
-      stdout: "pipe",
-      stderr: "pipe",
+    const proc = runSync([process.execPath, "./scripts/benchmark-scaling.ts", "--seed", "42", "--json"], {
+      timeout: 30_000,
     });
-    const stdout = await new Response(proc.stdout).text();
-    const exitCode = await proc.exited;
+    const stdout = proc.stdout.toString("utf8");
+    const exitCode = proc.exitCode;
 
     expect(exitCode).toBe(0);
     const parsed = JSON.parse(stdout) as {

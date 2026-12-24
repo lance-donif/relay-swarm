@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, runSync, test } from './test-compat.ts';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -9,10 +9,10 @@ import { pathToFileURL } from 'node:url';
 import { resolveDataDir } from '../src/mcp-server.ts';
 import { assertProperty } from './pbt-harness.ts';
 
-const PLUGIN_ROOT = path.resolve(import.meta.dir, '..');
+const PLUGIN_ROOT = path.resolve(import.meta.dirname, '..');
 const HOOK_SCRIPT = path.join(PLUGIN_ROOT, 'scripts', 'codex-hook.mjs');
 const ANTIGRAVITY_HOOK = path.join(PLUGIN_ROOT, 'scripts', 'relay-hook.mjs');
-const BUN_BIN = Bun.which('bun') ?? process.execPath;
+const NODE_BIN = process.execPath;
 const PBT_SEED = 0x5eeda11;
 const ACTIVE_STATE_FILE = 'active-legs.json';
 const STOP_FLAG_FILE = 'stop.flag';
@@ -109,7 +109,7 @@ function runRawHook(
   raw: string,
   options: { args?: string[]; env?: Record<string, string | undefined>; script?: string } = {},
 ): HookRunResult {
-  const result = Bun.spawnSync([BUN_BIN, options.script ?? HOOK_SCRIPT, ...(options.args ?? [])], {
+  const result = runSync([NODE_BIN, options.script ?? HOOK_SCRIPT, ...(options.args ?? [])], {
     cwd: PLUGIN_ROOT,
     stdin: Buffer.from(raw, 'utf8'),
     stdout: 'pipe',
@@ -394,6 +394,8 @@ describe('Codex lifecycle hook contract', () => {
           expect(handler.timeout).toBeLessThanOrEqual(600);
           expect(typeof handler.command).toBe('string');
           expect(typeof handler.commandWindows).toBe('string');
+          expect(handler.command).toMatch(/^node\s+/);
+          expect(handler.commandWindows).toMatch(/^node\s+/);
           expect(handler.command).toContain('${PLUGIN_ROOT}');
           expect(handler.commandWindows).toContain('%PLUGIN_ROOT%');
           expect(handler.command).not.toMatch(/\b(?:bash|sh|powershell|pwsh|cmd\.exe)\b/i);
@@ -770,7 +772,7 @@ describe('Codex Stop hook and lifecycle state', () => {
   });
 
   function startSharedMcp(env: Record<string, string>): McpSession {
-    return spawnMcpSession(BUN_BIN, ['./scripts/codex-mcp.mjs'], {
+    return spawnMcpSession(NODE_BIN, ['./scripts/codex-mcp.mjs'], {
       cwd: PLUGIN_ROOT, env: readChildEnvironment(env),
     });
   }
@@ -860,7 +862,7 @@ describe('Codex Stop hook and lifecycle state', () => {
     const flagPath = path.join(dataDir, STOP_FLAG_FILE);
     const hookEnv = { PLUGIN_DATA: dataDir };
 
-    const session = spawnMcpSession(BUN_BIN, ['run', './scripts/codex-mcp.mjs'], {
+    const session = spawnMcpSession(NODE_BIN, ['./scripts/codex-mcp.mjs'], {
       cwd: PLUGIN_ROOT,
       env: readChildEnvironment({ PLUGIN_DATA: dataDir }),
     });
@@ -1180,5 +1182,15 @@ describe('Codex hook Round 2: ownerConversationId & evalHarnessDir', () => {
         fixture.env,
       ),
     );
+  });
+
+  test('rejects unexpanded ${...} and %...% placeholders in resolveHookDataDir', () => {
+    const fakeHome = createTempDir('rs-codex-hook-home-');
+    expect(
+      hookCore.resolveHookDataDir(
+        { RELAY_SWARM_DATA_DIR: '%RELAY_SWARM_DATA_DIR%', PLUGIN_DATA: '${PLUGIN_DATA}' },
+        fakeHome,
+      ),
+    ).toBe(path.resolve(fakeHome, '.relay-swarm'));
   });
 });

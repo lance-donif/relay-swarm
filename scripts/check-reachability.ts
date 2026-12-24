@@ -1,4 +1,4 @@
-#!/usr/bin/env bun
+#!/usr/bin/env node
 /**
  * Real-entrypoint BFS reachability graph checker for relay-swarm.
  *
@@ -618,7 +618,7 @@ function discoverEntrypoints(repoRoot: string): Entrypoint[] {
       entrypoints.push({
         file: testFile,
         kind: 'test',
-        reason: 'Bun test entrypoint',
+        reason: 'Node test entrypoint',
       });
     }
   }
@@ -1037,6 +1037,6 @@ function main(): void {
 
 const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : '';
 const currentPath = fileURLToPath(import.meta.url);
-if (invokedPath === currentPath || (globalThis.Bun?.main && path.resolve(globalThis.Bun.main) === currentPath)) {
+if (invokedPath === currentPath) {
   main();
 }
