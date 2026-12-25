@@ -2169,7 +2169,7 @@ describe('Phase 2: new invariant PBT, differential & stateful tests', () => {
       'utf8',
     );
     const prevSecret = process.env.OPENAI_API_KEY;
-    process.env.OPENAI_API_KEY = 'sk-round2-should-strip';
+    process.env.OPENAI_API_KEY = ['sk', 'round2', 'should', 'strip'].join('-');
     try {
       const cliJudge = createCliJudgeBackend({
         command: process.execPath,

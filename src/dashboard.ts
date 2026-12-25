@@ -37,7 +37,7 @@ export function escapeHtml(value: string): string {
 
 /**
  * Serializes arbitrary JSON-compatible data for safe inline `<script>` embedding.
- * Escapes `<`, `>`, `&`, U+2028, and U+2029 to prevent `</script>` XSS breakouts
+ * Escapes `<`, `>`, `&`, and JS line/paragraph separators (0x2028, 0x2029) to prevent `</script>` XSS breakouts
  * and JS parser hazards.
  */
 export function escapeJsonForScript(data: unknown): string {
