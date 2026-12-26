@@ -118,6 +118,10 @@ function readArtifactFiles(rootDir: string, artifactPaths: string[]): Record<str
   for (const rawPath of artifactPaths) {
     const normalized = path.posix.normalize(rawPath.replace(/\\/g, '/'));
     const absPath = path.resolve(resolvedRoot, normalized);
+    const rel = path.relative(resolvedRoot, absPath);
+    if (rel.startsWith('..') || path.isAbsolute(rel)) {
+      continue;
+    }
     let stat: fs.Stats;
     try {
       stat = fs.lstatSync(absPath);
@@ -378,6 +382,7 @@ export class RelayMcpServerState {
   private initialSeedScore: number | null = null;
   private initialSeedArtifactId: string | null = null;
   private activeLegs = new Map<string, ActiveLegRecord>();
+  private committingLegs = new Set<string>();
   private commitControllers = new Map<string, AbortController>();
   // A Stop hint belongs to this server, not to the entire shared data directory.
   private activeMarker?: string;
@@ -693,7 +698,19 @@ export class RelayMcpServerState {
       dataDir: this.dataDir,
     };
     validateConfig(merged);
+    const storeNeedsRebuild =
+      merged.direction !== this.config.direction ||
+      merged.topK !== this.config.topK ||
+      merged.seed !== this.config.seed;
     this.config = merged;
+    if (storeNeedsRebuild) {
+      this.store = new ArtifactStore(
+        getStoreDir(this.dataDir),
+        this.config.direction,
+        this.config.topK,
+        this.config.seed,
+      );
+    }
     if (!this.config.allow_peer_chat) {
       this.peerMessages = [];
     }
@@ -852,7 +869,10 @@ export class RelayMcpServerState {
     }
 
     const reservedBudgetUsd = Math.min(this.config.legBudgetUsd, remainingBudgetUsd);
-    const workerId = typeof args.workerId === 'number' ? Math.floor(args.workerId) : 0;
+    const workerId =
+      typeof args.workerId === 'number' && Number.isFinite(args.workerId)
+        ? Math.floor(args.workerId)
+        : 0;
     const ownerConversationId = normalizeConversationId(args.ownerConversationId);
     const workerConversationId = normalizeConversationId(args.workerConversationId);
     const legIndex = this.legCounter++;
@@ -860,45 +880,55 @@ export class RelayMcpServerState {
     const legId = `leg-${legIndex}-w${workerId}-${crypto.randomUUID().slice(0, 8)}`;
 
     const workspacesRoot = path.join(this.dataDir, 'workspaces');
-    fs.mkdirSync(workspacesRoot, { recursive: true });
     const workspaceDir = path.join(workspacesRoot, legId);
-    safeWipeDir(workspaceDir);
-    fs.mkdirSync(workspaceDir, { recursive: true });
-
-    const bestBefore = this.store.getBest();
+    let baselineFiles: Record<string, string>;
     let sampled: ArtifactSnapshot | null = null;
     let backtracked = false;
-    if ((this.config.mode ?? 'relay') === 'fleet' && this.initialSeedArtifactId) {
-      sampled = this.store.getById(this.initialSeedArtifactId) ?? bestBefore;
-      backtracked = false;
-    } else {
-      const sampledResult = this.store.sampleForNextLeg(this.config.backtrackProb);
-      sampled = sampledResult.snapshot ?? bestBefore;
-      backtracked = sampledResult.backtracked;
-    }
-    this.store.materializeCleanWorkspace(sampled, workspaceDir);
-    const baselineFiles = readArtifactFiles(workspaceDir, this.config.artifactPaths);
+    let baselineScore: number | null = null;
+    let target: TargetAssignment;
+    try {
+      fs.mkdirSync(workspacesRoot, { recursive: true });
+      safeWipeDir(workspaceDir);
+      fs.mkdirSync(workspaceDir, { recursive: true });
 
-    const baselineScore = sampled ? sampled.score : null;
-    if (
-      this.initialSeedScore === null &&
-      typeof baselineScore === 'number' &&
-      Number.isFinite(baselineScore)
-    ) {
-      this.initialSeedScore = baselineScore;
+      const bestBefore = this.store.getBest();
+      if ((this.config.mode ?? 'relay') === 'fleet' && this.initialSeedArtifactId) {
+        sampled = this.store.getById(this.initialSeedArtifactId) ?? bestBefore;
+        backtracked = false;
+      } else {
+        const sampledResult = this.store.sampleForNextLeg(this.config.backtrackProb);
+        sampled = sampledResult.snapshot ?? bestBefore;
+        backtracked = sampledResult.backtracked;
+      }
+      this.store.materializeCleanWorkspace(sampled, workspaceDir);
+      baselineFiles = readArtifactFiles(workspaceDir, this.config.artifactPaths);
+
+      baselineScore = sampled ? sampled.score : null;
+      if (
+        this.initialSeedScore === null &&
+        typeof baselineScore === 'number' &&
+        Number.isFinite(baselineScore)
+      ) {
+        this.initialSeedScore = baselineScore;
+      }
+      const baselineKnown = baselineScore !== null && Number.isFinite(baselineScore);
+      const targetBaseline = baselineScore !== null && Number.isFinite(baselineScore) ? baselineScore : 0;
+      target = generateTarget({
+        baselineScore: targetBaseline,
+        direction: this.config.direction,
+        workerId,
+        legIndex,
+        totalWorkers: Math.max(1, this.config.concurrency),
+        theoreticalOptimum: this.config.theoreticalOptimum,
+        baseAggressiveness: this.config.targetAggressiveness,
+        baselineKnown,
+      });
+    } catch (err) {
+      this.legCounter = Math.max(0, this.legCounter - 1);
+      this.totalLegs = Math.max(0, this.totalLegs - 1);
+      safeWipeDir(workspaceDir);
+      throw err;
     }
-    const baselineKnown = baselineScore !== null && Number.isFinite(baselineScore);
-    const targetBaseline = baselineKnown ? baselineScore : 0;
-    const target: TargetAssignment = generateTarget({
-      baselineScore: targetBaseline,
-      direction: this.config.direction,
-      workerId,
-      legIndex,
-      totalWorkers: Math.max(1, this.config.concurrency),
-      theoreticalOptimum: this.config.theoreticalOptimum,
-      baseAggressiveness: this.config.targetAggressiveness,
-      baselineKnown,
-    });
 
     const record: ActiveLegRecord = {
       legId,
@@ -923,6 +953,8 @@ export class RelayMcpServerState {
     } catch (err) {
       this.activeLegs.delete(legId);
       this.reservedBudgetUsd = Math.max(0, this.reservedBudgetUsd - reservedBudgetUsd);
+      this.legCounter = Math.max(0, this.legCounter - 1);
+      this.totalLegs = Math.max(0, this.totalLegs - 1);
       this.syncActiveLegState();
       safeWipeDir(workspaceDir);
       throw new Error(
@@ -1032,6 +1064,9 @@ export class RelayMcpServerState {
 
   public async handleCommitLeg(args: Record<string, unknown>): Promise<unknown> {
     const legId = typeof args.legId === 'string' ? args.legId : '';
+    if (legId && this.committingLegs.has(legId)) {
+      throw new Error(`Commit already in progress for legId "${legId}"`);
+    }
     const record = this.activeLegs.get(legId);
     const workspaceDir = typeof args.workspaceDir === 'string' && args.workspaceDir.trim()
       ? path.resolve(args.workspaceDir)
@@ -1064,6 +1099,9 @@ export class RelayMcpServerState {
       throw new Error('peerMessage is rejected while allow_peer_chat is false.');
     }
     const explicitObservations = validateJudgeObservations(args.observations);
+    if (record) {
+      this.committingLegs.add(record.legId);
+    }
     const ownerConversationId = record?.ownerConversationId;
     const workerConversationId =
       normalizeConversationId(args.workerConversationId) ?? record?.workerConversationId;
@@ -1277,6 +1315,9 @@ export class RelayMcpServerState {
         ...(suspiciousFiles.length > 0 ? { suspiciousFiles } : {}),
       };
     } finally {
+      if (record) {
+        this.committingLegs.delete(record.legId);
+      }
       this.commitControllers.delete(commitToken);
       if (record && this.runEpoch === boundEpoch) {
         this.activeLegs.delete(record.legId);
@@ -1647,10 +1688,10 @@ export function startMcpServer(initialDataDir?: string): void {
 
   rl.on('close', () => {
     void (async () => {
+      state.dispose();
       if (inFlight.size > 0) {
         await Promise.allSettled(inFlight);
       }
-      state.dispose();
       process.exit(0);
     })();
   });

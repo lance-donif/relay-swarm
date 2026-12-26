@@ -224,9 +224,10 @@ export class AshaTaperScheduler {
     if (!Number.isFinite(score)) return false;
 
     const ranked = this.getRankedAtRung(rung, record.bracket);
+    const finiteCount = ranked.filter((entry) => Number.isFinite(entry.score)).length;
     const keepCount = Math.max(
       1,
-      Math.floor(ranked.length / this.config.reductionFactor),
+      Math.floor(finiteCount / this.config.reductionFactor),
     );
     const rank = ranked.findIndex((entry) => entry.trialId === trialId);
     return rank >= 0 && rank < keepCount;
@@ -238,10 +239,11 @@ export class AshaTaperScheduler {
   getRungStats(rung: number, bracket: number): RungStats {
     this.assertValidBracket(bracket);
     const ranked = this.getRankedAtRung(rung, bracket);
+    const finiteCount = ranked.filter((entry) => Number.isFinite(entry.score)).length;
     const keepCount =
-      ranked.length === 0
+      finiteCount === 0
         ? 0
-        : Math.max(1, Math.floor(ranked.length / this.config.reductionFactor));
+        : Math.max(1, Math.floor(finiteCount / this.config.reductionFactor));
     const bestEntry = ranked[0];
     const cutoffEntry = keepCount > 0 ? ranked[keepCount - 1] : undefined;
 
@@ -656,15 +658,18 @@ export class ParallelTemperingLadder {
       if (stats && stats.attempts > 0) {
         const acc = stats.accepted / stats.attempts;
         if (acc < this.targetAcceptLow) {
-          // Acceptance too low: compress spacing closer to 1.
+          // Acceptance too low: compress spacing closer to 1 without widening an already-tight ratio.
           const err = this.targetAcceptCenter - acc;
+          const floorRatio = Math.min(this.minSpacingFactor, ratio);
           const nextRatio = Math.max(
-            this.minSpacingFactor,
+            floorRatio,
             1 + (ratio - 1) * Math.exp(-this.adaptRate * err),
           );
           if (Math.abs(nextRatio - ratio) > 1e-12) {
             ratio = nextRatio;
             adjusted = true;
+            this.totalAttempts = Math.max(0, this.totalAttempts - stats.attempts);
+            this.totalAccepted = Math.max(0, this.totalAccepted - stats.accepted);
             stats.attempts = 0;
             stats.accepted = 0;
           }
@@ -678,6 +683,8 @@ export class ParallelTemperingLadder {
           if (Math.abs(nextRatio - ratio) > 1e-12) {
             ratio = nextRatio;
             adjusted = true;
+            this.totalAttempts = Math.max(0, this.totalAttempts - stats.attempts);
+            this.totalAccepted = Math.max(0, this.totalAccepted - stats.accepted);
             stats.attempts = 0;
             stats.accepted = 0;
           }

@@ -58,6 +58,10 @@ function readArtifactFiles(rootDir: string, artifactPaths: string[]): Record<str
   for (const rawPath of artifactPaths) {
     const normalized = path.posix.normalize(rawPath.replace(/\\/g, '/'));
     const absPath = path.resolve(resolvedRoot, normalized);
+    const rel = path.relative(resolvedRoot, absPath);
+    if (rel.startsWith('..') || path.isAbsolute(rel)) {
+      continue;
+    }
     let stat: fs.Stats;
     try {
       stat = fs.lstatSync(absPath);
@@ -325,7 +329,7 @@ export class RelaySwarmScheduler {
       return false;
     }
     const availableBudget = this.config.globalBudgetUsd - (this.spentBudgetUsd + this.reservedBudgetUsd);
-    return availableBudget > 0;
+    return availableBudget > 0 && this.config.legBudgetUsd > 0;
   }
 
   private reserveBudget(): { legBudget: number; legIndex: number } | null {
@@ -681,7 +685,10 @@ export class RelaySwarmScheduler {
           break;
         }
         if (!this.canReserveNextLeg()) {
-          if (this.spentBudgetUsd + this.reservedBudgetUsd >= this.config.globalBudgetUsd) {
+          if (
+            this.config.legBudgetUsd <= 0 ||
+            this.spentBudgetUsd + this.reservedBudgetUsd >= this.config.globalBudgetUsd
+          ) {
             stoppedReason = 'budget_exhausted';
           } else {
             stoppedReason = 'max_legs';

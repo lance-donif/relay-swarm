@@ -108,6 +108,7 @@ function isValidPointerDirString(raw: unknown): raw is string {
   if (/[\0\r\n,;]/.test(raw)) return false;
   if (UNEXPANDED_PLACEHOLDER_RE.test(raw)) return false;
   const winDrive = hasWindowsDrivePrefix(raw);
+  if (winDrive && process.platform !== 'win32') return false;
   const posixAbs = raw.startsWith('/');
   if (!winDrive && !posixAbs && !isAbsolute(raw)) return false;
   const rest = winDrive ? raw.slice(2) : raw;
@@ -884,6 +885,7 @@ export async function startDashboardServer(
     }
 
     if (pathname === '/' || pathname === '/index.html') {
+      tracker.refreshIfChanged();
       const html = renderDashboardHtml(tracker.getSnapshot(), {
         sseUrl: '/api/stream',
         stateUrl: '/api/state',

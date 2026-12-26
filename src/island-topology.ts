@@ -385,9 +385,9 @@ export class IslandSwarmTopology {
     if (existing) {
       if (isBetterScore(score, existing.score, this.direction)) {
         existing.score = score;
+        existing.weight = assignedWeight;
+        existing.addedRound = roundIndex;
       }
-      existing.weight = assignedWeight;
-      existing.addedRound = roundIndex;
       return;
     }
 
@@ -544,6 +544,9 @@ export class IslandSwarmTopology {
       } else {
         const worstIdx = this.findWorstIndex(targetPool);
         const evicted = targetPool[worstIdx];
+        if (evicted && !isBetterScore(migrant.score, evicted.score, this.direction)) {
+          continue;
+        }
         replacedArtifactId = evicted ? evicted.id : null;
         targetPool[worstIdx] = migrant;
       }

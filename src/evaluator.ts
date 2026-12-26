@@ -659,6 +659,12 @@ export async function runIsolatedEval(params: IsolatedEvalParams): Promise<EvalR
       }
 
       try {
+        const realWorkspace = fs.realpathSync(workspaceDir);
+        const realSrc = fs.realpathSync(srcPath);
+        const relToWorkspace = path.relative(realWorkspace, realSrc);
+        if (relToWorkspace.startsWith("..") || path.isAbsolute(relToWorkspace)) {
+          throw new Error(`Artifact path escapes workspace via symlink: ${relPath}`);
+        }
         copyPathNoSymlinks(srcPath, destPath, false);
       } catch (err) {
         return {
@@ -678,7 +684,13 @@ export async function runIsolatedEval(params: IsolatedEvalParams): Promise<EvalR
     let harnessBeforeHash: string | null = null;
     if (evalHarnessDir) {
       const resolvedHarness = path.resolve(evalHarnessDir);
-      if (!fs.existsSync(resolvedHarness) || !fs.statSync(resolvedHarness).isDirectory()) {
+      let harnessStat: fs.Stats | null = null;
+      try {
+        harnessStat = fs.lstatSync(resolvedHarness);
+      } catch {
+        harnessStat = null;
+      }
+      if (!harnessStat || harnessStat.isSymbolicLink() || !harnessStat.isDirectory()) {
         return {
           score: Number.NaN,
           rawOutput: "",
@@ -743,7 +755,15 @@ export async function runIsolatedEval(params: IsolatedEvalParams): Promise<EvalR
         settled = true;
         if (timer) clearTimeout(timer);
         const finalize = () => {
-          if (killTimer) clearTimeout(killTimer);
+          if (killTimer && process.platform !== "win32" && typeof child.pid === "number") {
+            try {
+              process.kill(-child.pid, 0);
+            } catch {
+              clearTimeout(killTimer);
+            }
+          } else if (killTimer) {
+            clearTimeout(killTimer);
+          }
           if (abortListener && params.signal) {
             params.signal.removeEventListener("abort", abortListener);
           }
@@ -824,10 +844,15 @@ export async function runIsolatedEval(params: IsolatedEvalParams): Promise<EvalR
     let error: string | undefined;
 
     if (evalHarnessDir && harnessBeforeHash !== null) {
-      const harnessAfterHash = hashHarnessSnapshot(evalDir, harnessEntries);
-      if (harnessAfterHash !== harnessBeforeHash) {
+      try {
+        const harnessAfterHash = hashHarnessSnapshot(evalDir, harnessEntries);
+        if (harnessAfterHash !== harnessBeforeHash) {
+          tampered = true;
+          error = "Eval harness integrity check failed: SHA-256 mismatch after execution.";
+        }
+      } catch (err) {
         tampered = true;
-        error = "Eval harness integrity check failed: SHA-256 mismatch after execution.";
+        error = `Eval harness integrity check failed: ${err instanceof Error ? err.message : String(err)}`;
       }
     }
 

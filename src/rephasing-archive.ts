@@ -586,7 +586,7 @@ export class AlpsArchive {
    */
   promoteAged(): AlpsPromotionEvent[] {
     const events: AlpsPromotionEvent[] = [];
-    for (let i = 0; i < this.layers.length; i++) {
+    for (let i = 0; i < this.layers.length - 1; i++) {
       const layer = this.layers[i];
       if (!layer) continue;
       const aged = layer.extractAged();

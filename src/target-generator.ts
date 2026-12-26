@@ -29,8 +29,10 @@ function selectProfileAndMultiplier(
   }
   // Assign distinct slots across each wave of K workers so workerId 0..K-1 never collide,
   // rotating the assignment cleanly on each subsequent wave.
+  const safeWorkerId = Number.isFinite(workerId) ? Math.floor(Math.abs(workerId)) : 0;
+  const safeLegIndex = Number.isFinite(legIndex) ? Math.floor(Math.abs(legIndex)) : 0;
   const slot =
-    ((Math.abs(workerId) % totalWorkers) + Math.floor(Math.abs(legIndex) / totalWorkers)) %
+    ((safeWorkerId % totalWorkers) + Math.floor(safeLegIndex / totalWorkers)) %
     totalWorkers;
   const normalized = slot / (totalWorkers - 1);
   const profileIdx = Math.min(

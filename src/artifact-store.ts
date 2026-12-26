@@ -166,8 +166,17 @@ function atomicWriteJson(filePath: string, value: unknown, backupPath?: string):
     }
   }
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
-  writeFileSync(tmpPath, JSON.stringify(value, null, 2) + '\n', 'utf8');
-  renameSync(tmpPath, filePath);
+  try {
+    writeFileSync(tmpPath, JSON.stringify(value, null, 2) + '\n', 'utf8');
+    renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      rmSync(tmpPath, { force: true });
+    } catch {
+      // Ignore cleanup errors
+    }
+    throw err;
+  }
 }
 
 /** Deterministic Mulberry32 PRNG when a seed is supplied. */
@@ -423,7 +432,9 @@ export class ArtifactStore {
     if (!best) {
       return { snapshot: null, backtracked: false };
     }
-    const clampedProb = Math.min(1, Math.max(0, backtrackProb));
+    const clampedProb = Number.isFinite(backtrackProb)
+      ? Math.min(1, Math.max(0, backtrackProb))
+      : 0;
     const roll = (rng ?? this.defaultRng)();
 
     if (roll >= clampedProb) {

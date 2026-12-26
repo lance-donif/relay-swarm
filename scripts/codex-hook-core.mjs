@@ -155,10 +155,11 @@ function expandEnvironment(token, env) {
     const value = readEnv(env, String(name));
     return typeof value === 'string' ? value : match;
   });
+  const homeDir = readEnv(env, 'HOME') || os.homedir();
   if (out === '~') {
-    out = os.homedir();
+    out = homeDir;
   } else if (out.startsWith('~/') || out.startsWith('~\\')) {
-    out = path.join(os.homedir(), out.slice(2));
+    out = path.join(homeDir, out.slice(2));
   }
   return out;
 }
@@ -298,7 +299,7 @@ function tokenizeShell(input) {
 const REDIRECTION_OPS = new Set(['>', '>>', '>|']);
 const SEGMENT_OPS = new Set([';', '&&', '||', '|', '&', '(', ')', '\n', '\r']);
 const SHELL_COMMANDS = new Set(['bash', 'sh', 'zsh', 'dash', 'fish', 'cmd', 'powershell', 'pwsh']);
-const SHELL_COMMAND_FLAGS = new Set(['-c', '/c', '-command', '-encodedcommand', '-file']);
+const SHELL_COMMAND_FLAGS = new Set(['-c', '/c', '-command', '-encodedcommand', '-enc', '-ec', '-file']);
 const CHANGE_DIR_COMMANDS = new Set(['cd', 'chdir', 'set-location', 'sl', 'pushd']);
 const MOVE_COMMANDS = new Set(['mv', 'move', 'rename', 'ren', 'move-item', 'mi', 'rename-item', 'rni']);
 const DELETE_COMMANDS = new Set([
@@ -409,7 +410,25 @@ function rawFallbackWritesProtected(rawCommand, state) {
   return false;
 }
 
-function analyzeShellCommand(rawCommand, initialState) {
+function decodePowerShellEncodedCommand(encoded) {
+  if (typeof encoded !== 'string') return null;
+  const compact = encoded.replace(/\s+/g, '');
+  if (!compact || compact.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(compact)) {
+    return null;
+  }
+  try {
+    const buf = Buffer.from(compact, 'base64');
+    if (buf.length === 0 || buf.length % 2 !== 0) return null;
+    const decoded = buf.toString('utf16le');
+    if (!decoded.trim() || decoded.includes('\0')) return null;
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
+function analyzeShellCommand(rawCommand, initialState, depth = 0) {
+  if (depth > 4) return true;
   const state = { ...initialState };
   const tokens = tokenizeShell(rawCommand);
   let segment = [];
@@ -448,10 +467,24 @@ function analyzeShellCommand(rawCommand, initialState) {
     }
 
     if (SHELL_COMMANDS.has(cmd)) {
-      const flagIndex = args.findIndex((arg) => SHELL_COMMAND_FLAGS.has(arg.toLowerCase()));
-      if (flagIndex >= 0 && flagIndex + 1 < args.length) {
-        const nested = args.slice(flagIndex + 1).join(' ');
-        if (analyzeShellCommand(nested, state)) return true;
+      const isPowerShell = cmd === 'powershell' || cmd === 'pwsh';
+      const isPosixShell = cmd === 'bash' || cmd === 'sh' || cmd === 'zsh' || cmd === 'dash' || cmd === 'fish';
+      const flagIndex = args.findIndex((arg) => {
+        const lower = arg.toLowerCase();
+        if (SHELL_COMMAND_FLAGS.has(lower)) return true;
+        return isPosixShell && /^-[a-z]*c$/i.test(arg);
+      });
+      if (flagIndex >= 0) {
+        const flagLower = args[flagIndex].toLowerCase();
+        if (isPowerShell && (flagLower === '-encodedcommand' || flagLower === '-enc' || flagLower === '-ec')) {
+          if (flagIndex + 1 >= args.length) return true;
+          const decoded = decodePowerShellEncodedCommand(args[flagIndex + 1]);
+          if (!decoded) return true;
+          if (analyzeShellCommand(decoded, state, depth + 1)) return true;
+        } else if (flagIndex + 1 < args.length) {
+          const nested = args.slice(flagIndex + 1).join(' ');
+          if (analyzeShellCommand(nested, state, depth + 1)) return true;
+        }
       }
     }
 
@@ -476,7 +509,18 @@ function analyzeShellCommand(rawCommand, initialState) {
       }
     } else if (COPY_COMMANDS.has(cmd)) {
       const pos = positionalArgs(args);
-      writeTargets = pos.length > 1 ? [pos[pos.length - 1]] : [];
+      const targetDirTargets = [];
+      for (let idx = 0; idx < args.length; idx++) {
+        const a = args[idx];
+        if ((a === '-t' || a === '--target-directory') && idx + 1 < args.length) {
+          targetDirTargets.push(args[idx + 1]);
+        } else if (a.startsWith('--target-directory=')) {
+          targetDirTargets.push(a.slice('--target-directory='.length));
+        }
+      }
+      writeTargets = targetDirTargets.length > 0
+        ? targetDirTargets
+        : (pos.length > 1 ? [pos[pos.length - 1]] : []);
     } else if (CREATE_COMMANDS.has(cmd)) {
       writeTargets = positionalArgs(args);
     } else if (cmd === 'robocopy') {
@@ -489,8 +533,7 @@ function analyzeShellCommand(rawCommand, initialState) {
     } else if (cmd === 'sed' || cmd === 'perl') {
       const inPlace = args.some((arg) => arg === '-i' || arg.startsWith('-i'));
       if (inPlace) {
-        const pos = positionalArgs(args);
-        if (pos.length > 0) writeTargets = [pos[pos.length - 1]];
+        writeTargets = positionalArgs(args);
       }
     }
 
@@ -725,7 +768,7 @@ export function readActiveLegState(dataDir, callerConversationId) {
       : '';
   try {
     for (const name of fs.readdirSync(dataDir)) {
-      if (name !== ACTIVE_LEG_STATE_FILENAME && !/^active-legs\.[0-9a-f-]{36}\.json$/.test(name)) continue;
+      if (name !== ACTIVE_LEG_STATE_FILENAME && !/^active-legs\.[0-9a-f-]{36}\.json$/i.test(name)) continue;
       const marker = readActiveMarker(path.join(dataDir, name));
       for (const leg of marker.legs) {
         const owner =

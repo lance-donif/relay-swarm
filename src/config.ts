@@ -5,6 +5,7 @@ import {
   renameSync,
   writeFileSync,
 } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
 import type { JudgeConfig, RelaySwarmConfig } from './types.ts';
 
@@ -382,7 +383,7 @@ export function saveConfig(config: RelaySwarmConfig, configPath: string): void {
   const dir = dirname(absPath);
   mkdirSync(dir, { recursive: true });
 
-  const tmpPath = `${absPath}.${process.pid}.${Date.now()}.tmp`;
+  const tmpPath = `${absPath}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
   writeFileSync(tmpPath, serializeConfig(config), 'utf8');
   renameSync(tmpPath, absPath);
 }

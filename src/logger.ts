@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { scoreDelta, type LegLogEntry, type OptimizationDirection } from "./types.ts";
@@ -192,7 +193,7 @@ function computeScalingMetrics(
   const isColdStartSyntheticZero =
     firstEntry !== undefined &&
     firstEntry.parentArtifactId === null &&
-    firstEntry.target?.baselineScore === 0;
+    firstEntry.target?.baselineKnown === false;
   if (
     firstEntry !== undefined &&
     !isColdStartSyntheticZero &&
@@ -213,7 +214,12 @@ function computeScalingMetrics(
       totalDurationMs += entry.durationMs;
       durations.push(entry.durationMs);
     }
-    if (typeof entry.finalScore === "number" && Number.isFinite(entry.finalScore)) {
+    if (
+      !entry.wiped &&
+      !entry.tampered &&
+      typeof entry.finalScore === "number" &&
+      Number.isFinite(entry.finalScore)
+    ) {
       if (baselineScore === null) {
         baselineScore = entry.finalScore;
       }
@@ -344,7 +350,12 @@ export class RelayLogger {
       if (typeof entry.durationMs === "number" && Number.isFinite(entry.durationMs)) {
         totalDurationMs += entry.durationMs;
       }
-      if (typeof entry.finalScore === "number" && Number.isFinite(entry.finalScore)) {
+      if (
+        !entry.wiped &&
+        !entry.tampered &&
+        typeof entry.finalScore === "number" &&
+        Number.isFinite(entry.finalScore)
+      ) {
         if (bestScore === null) {
           bestScore = entry.finalScore;
         } else if (direction === "min" ? entry.finalScore < bestScore : entry.finalScore > bestScore) {
@@ -433,7 +444,7 @@ export class RelayLogger {
     const dir = path.dirname(targetPath);
     fs.mkdirSync(dir, { recursive: true });
     const content = this.generateMarkdownReport(direction);
-    const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+    const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${randomBytes(4).toString("hex")}.tmp`;
     try {
       fs.writeFileSync(tmpPath, content, "utf8");
       fs.renameSync(tmpPath, targetPath);

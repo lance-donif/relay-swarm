@@ -581,10 +581,16 @@ function analyzeShellCommand(rawCommand, initialState, depth = 0) {
     }
 
     if (SHELL_COMMANDS.has(cmd)) {
-      const flagIndex = args.findIndex((arg) => SHELL_COMMAND_FLAGS.has(arg.toLowerCase()));
+      const isPowerShell = cmd === 'powershell' || cmd === 'pwsh';
+      const isPosixShell = cmd === 'bash' || cmd === 'sh' || cmd === 'zsh' || cmd === 'dash' || cmd === 'fish';
+      const flagIndex = args.findIndex((arg) => {
+        const lower = arg.toLowerCase();
+        if (SHELL_COMMAND_FLAGS.has(lower)) return true;
+        return isPosixShell && /^-[a-z]*c$/i.test(arg);
+      });
       if (flagIndex >= 0) {
         const flagLower = args[flagIndex].toLowerCase();
-        if (flagLower === '-encodedcommand' || flagLower === '-enc' || flagLower === '-ec') {
+        if (isPowerShell && (flagLower === '-encodedcommand' || flagLower === '-enc' || flagLower === '-ec')) {
           if (flagIndex + 1 >= args.length) {
             diagnostic(`Fail-safe deny on ${cmd} ${flagLower} with missing payload`);
             return true;
@@ -633,7 +639,18 @@ function analyzeShellCommand(rawCommand, initialState, depth = 0) {
       }
     } else if (COPY_COMMANDS.has(cmd)) {
       const pos = positionalArgs(args);
-      writeTargets = pos.length > 1 ? [pos[pos.length - 1]] : [];
+      const targetDirTargets = [];
+      for (let idx = 0; idx < args.length; idx++) {
+        const a = args[idx];
+        if ((a === '-t' || a === '--target-directory') && idx + 1 < args.length) {
+          targetDirTargets.push(args[idx + 1]);
+        } else if (a.startsWith('--target-directory=')) {
+          targetDirTargets.push(a.slice('--target-directory='.length));
+        }
+      }
+      writeTargets = targetDirTargets.length > 0
+        ? targetDirTargets
+        : (pos.length > 1 ? [pos[pos.length - 1]] : []);
     } else if (CREATE_COMMANDS.has(cmd)) {
       writeTargets = positionalArgs(args);
     } else if (cmd === 'robocopy') {
@@ -646,8 +663,7 @@ function analyzeShellCommand(rawCommand, initialState, depth = 0) {
     } else if (cmd === 'sed' || cmd === 'perl') {
       const inPlace = args.some((arg) => arg === '-i' || arg.startsWith('-i'));
       if (inPlace) {
-        const pos = positionalArgs(args);
-        if (pos.length > 0) writeTargets = [pos[pos.length - 1]];
+        writeTargets = positionalArgs(args);
       }
     }
 

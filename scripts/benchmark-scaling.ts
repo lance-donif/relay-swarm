@@ -560,7 +560,8 @@ function runAlpsRephasingTaper(seed: number, cfg: LandscapeConfig): TrialResult 
           plasticityMultiplier: 1.0,
         });
         spent += 1;
-        if (next.score > elite.score) {
+        const currentEliteScore = layers[2]?.score ?? elite.score;
+        if (next.score > currentEliteScore) {
           layers[2] = next;
           improved = true;
           if (next.score > best.score) {
@@ -767,15 +768,18 @@ export function runSingleTrial(
 
 function summarizeTrials(strategy: StrategyName, results: readonly TrialResult[], totalBudget: number): StrategySummary {
   const scores = results.map((r) => r.bestScore).sort((a, b) => a - b);
-  const avgBestScore = scores.reduce((sum, s) => sum + s, 0) / scores.length;
+  const avgBestScore =
+    scores.length === 0 ? 0 : scores.reduce((sum, s) => sum + s, 0) / scores.length;
   const mid = Math.floor(scores.length / 2);
   const medianBestScore =
-    scores.length % 2 === 1
-      ? (scores[mid] ?? 0)
-      : ((scores[mid - 1] ?? 0) + (scores[mid] ?? 0)) / 2;
+    scores.length === 0
+      ? 0
+      : scores.length % 2 === 1
+        ? (scores[mid] ?? 0)
+        : ((scores[mid - 1] ?? 0) + (scores[mid] ?? 0)) / 2;
 
   const breakthroughs = results.filter((r) => r.breakthrough);
-  const breakthroughRate = breakthroughs.length / results.length;
+  const breakthroughRate = results.length === 0 ? 0 : breakthroughs.length / results.length;
   const costs = breakthroughs
     .map((r) => r.costToTarget)
     .filter((c): c is number => c !== null);
