@@ -20,7 +20,7 @@ function readEnv(env, name) {
   return undefined;
 }
 
-const UNEXPANDED_ENV_VAR_RE = /\$\{[^}]+\}|%[^%]+%/;
+const UNEXPANDED_ENV_VAR_RE = /\$\{[A-Za-z_][A-Za-z0-9_]*\}|%[A-Za-z_][A-Za-z0-9_()]*%/;
 
 export function resolveHookDataDir(env = process.env, homeDir = os.homedir()) {
   for (const name of ['RELAY_SWARM_DATA_DIR', 'PLUGIN_DATA']) {
@@ -46,7 +46,7 @@ function isPathInside(root, candidate) {
   const rootNorm = comparisonPath(root);
   const candidateNorm = comparisonPath(candidate);
   const rel = path.relative(rootNorm, candidateNorm);
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
 function canonicalizeExistingPrefix(targetPath) {
@@ -155,7 +155,7 @@ function expandEnvironment(token, env) {
     const value = readEnv(env, String(name));
     return typeof value === 'string' ? value : match;
   });
-  const homeDir = readEnv(env, 'HOME') || os.homedir();
+  const homeDir = readEnv(env, 'HOME') || readEnv(env, 'USERPROFILE') || os.homedir();
   if (out === '~') {
     out = homeDir;
   } else if (out.startsWith('~/') || out.startsWith('~\\')) {
@@ -531,7 +531,7 @@ function analyzeShellCommand(rawCommand, initialState, depth = 0) {
         if (arg.toLowerCase().startsWith('of=')) writeTargets.push(arg.slice(3));
       }
     } else if (cmd === 'sed' || cmd === 'perl') {
-      const inPlace = args.some((arg) => arg === '-i' || arg.startsWith('-i'));
+      const inPlace = args.some((arg) => arg === '-i' || arg.startsWith('-i') || arg === '--in-place' || arg.startsWith('--in-place='));
       if (inPlace) {
         writeTargets = positionalArgs(args);
       }

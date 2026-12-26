@@ -181,7 +181,9 @@ function isFiniteNumber(value: unknown): value is number {
 function roundTo(value: number, decimals = 4): number {
   if (!Number.isFinite(value)) return 0;
   const factor = 10 ** decimals;
-  return Math.round(value * factor) / factor;
+  const rounded = Math.round(value * factor) / factor;
+  if (!Number.isFinite(rounded)) return Object.is(value, -0) ? 0 : value;
+  return Object.is(rounded, -0) ? 0 : rounded;
 }
 
 function formatElapsedMs(ms: number): string {
@@ -247,7 +249,11 @@ function deriveMetricsFromLogs(
   let bestScore: number | null = null;
 
   const firstLog = logs[0];
-  if (firstLog !== undefined && isFiniteNumber(firstLog.target?.baselineScore)) {
+  if (
+    firstLog !== undefined &&
+    firstLog.target?.baselineKnown !== false &&
+    isFiniteNumber(firstLog.target?.baselineScore)
+  ) {
     baselineScore = firstLog.target.baselineScore;
   }
 
@@ -255,11 +261,11 @@ function deriveMetricsFromLogs(
     if (entry.improved) improvedLegs += 1;
     if (entry.wiped) wipedLegs += 1;
     if (entry.tampered) tamperedLegs += 1;
-    if (isFiniteNumber(entry.costUsd)) totalCostUsd += entry.costUsd;
+    if (isFiniteNumber(entry.costUsd) && entry.costUsd >= 0) totalCostUsd += entry.costUsd;
     if (isFiniteNumber(entry.durationMs) && entry.durationMs >= 0) {
       durations.push(entry.durationMs);
     }
-    if (isFiniteNumber(entry.finalScore)) {
+    if (!entry.tampered && isFiniteNumber(entry.finalScore)) {
       if (baselineScore === null) baselineScore = entry.finalScore;
       if (bestScore === null || isBetterScore(entry.finalScore, bestScore, direction)) {
         bestScore = entry.finalScore;
@@ -357,7 +363,9 @@ function createMember(params: {
  */
 export function buildSnapshotFromState(input: BuildSnapshotInput): DashboardSnapshot {
   const pool = input.pool ?? null;
-  const logs = Array.isArray(input.logs) ? input.logs : [];
+  const logs = (Array.isArray(input.logs) ? input.logs : []).filter(
+    (entry): entry is LegLogEntry => Boolean(entry) && typeof entry === 'object',
+  );
   const direction: OptimizationDirection =
     input.direction ?? pool?.direction ?? 'max';
   const rawIsLive = input.isLive ?? logs.some((entry) => entry.status === 'running');
@@ -369,16 +377,16 @@ export function buildSnapshotFromState(input: BuildSnapshotInput): DashboardSnap
     input.metrics ?? deriveMetricsFromLogs(logs, pool, direction);
 
   const history = Array.isArray(pool?.history) ? pool.history : [];
-  const totalLegs = Math.max(logs.length, metrics.totalLegs || 0);
+  const totalLegs = Math.max(logs.length, isFiniteNumber(metrics.totalLegs) && metrics.totalLegs >= 0 ? metrics.totalLegs : 0);
   const promotedLegs = logs.length > 0
     ? logs.filter((entry) => entry.improved).length
-    : metrics.improvedLegs;
+    : (isFiniteNumber(metrics.improvedLegs) && metrics.improvedLegs >= 0 ? metrics.improvedLegs : 0);
   const wipedLegs = logs.length > 0
     ? logs.filter((entry) => entry.wiped).length
-    : metrics.wipedLegs;
+    : (isFiniteNumber(metrics.wipedLegs) && metrics.wipedLegs >= 0 ? metrics.wipedLegs : 0);
   const tamperedLegs = logs.length > 0
     ? logs.filter((entry) => entry.tampered).length
-    : metrics.tamperedLegs;
+    : (isFiniteNumber(metrics.tamperedLegs) && metrics.tamperedLegs >= 0 ? metrics.tamperedLegs : 0);
 
   let totalDurationMs = 0;
   for (const entry of logs) {
@@ -389,7 +397,7 @@ export function buildSnapshotFromState(input: BuildSnapshotInput): DashboardSnap
 
   const workerIds = new Set<number>();
   for (const entry of logs) {
-    if (isFiniteNumber(entry.workerId)) workerIds.add(entry.workerId);
+    workerIds.add(isFiniteNumber(entry.workerId) ? entry.workerId : 0);
   }
   for (const snap of history) {
     if (snap && isFiniteNumber(snap.workerId)) workerIds.add(snap.workerId);
@@ -410,7 +418,9 @@ export function buildSnapshotFromState(input: BuildSnapshotInput): DashboardSnap
     const baseline = isFiniteNumber(entry.target?.baselineScore)
       ? entry.target.baselineScore
       : metrics.baselineScore;
-    const score = isFiniteNumber(entry.finalScore) ? entry.finalScore : undefined;
+    const score = isFiniteNumber(entry.finalScore)
+      ? (Object.is(entry.finalScore, -0) ? 0 : entry.finalScore)
+      : undefined;
     const rawDelta =
       score !== undefined && baseline !== null && isFiniteNumber(baseline)
         ? scoreDelta(score, baseline, direction)
@@ -445,7 +455,7 @@ export function buildSnapshotFromState(input: BuildSnapshotInput): DashboardSnap
       summary: summaryParts.join(' '),
       diffSummary: entry.diffSummary,
       durationMs: isFiniteNumber(entry.durationMs) ? entry.durationMs : 0,
-      costUsd: isFiniteNumber(entry.costUsd) ? roundTo(entry.costUsd, 4) : 0,
+      costUsd: isFiniteNumber(entry.costUsd) && entry.costUsd >= 0 ? roundTo(entry.costUsd, 4) : 0,
       isNew: idx >= recentThreshold && logs.length > 0,
     });
 
@@ -466,7 +476,11 @@ export function buildSnapshotFromState(input: BuildSnapshotInput): DashboardSnap
       alerts.push({
         id: `alert-stall-${entry.legId || legNum}`,
         title: `${workerLabel} 已停滞`,
-        message: entry.judgeDecision?.reason ?? `第 #${legNum} 轮已被停滞裁判擦除。`,
+        message:
+          entry.judgeDecision?.reason ??
+          (entry.wiped
+            ? `第 #${legNum} 轮已被停滞裁判擦除。`
+            : `第 #${legNum} 轮被停滞裁判标记为停滞。`),
         severity: 'warning',
         memberId: workerIdStr,
         legNumber: legNum,
@@ -480,10 +494,11 @@ export function buildSnapshotFromState(input: BuildSnapshotInput): DashboardSnap
         : entry.status === 'running'
           ? 'waiting'
           : 'relay';
+    const isStallEdge = Boolean(entry.wiped || status === 'stalled');
     edges.push({
       id: `edge-${entry.legId || legNum}`,
-      from: entry.wiped ? 'stall-judge' : workerIdStr,
-      to: entry.wiped ? workerIdStr : 'coordinator',
+      from: isStallEdge ? 'stall-judge' : workerIdStr,
+      to: isStallEdge ? workerIdStr : 'coordinator',
       kind: edgeKind,
       legNumber: legNum,
       label: delta !== undefined ? `${delta >= 0 ? '+' : ''}${delta}` : verdict,
@@ -509,13 +524,16 @@ export function buildSnapshotFromState(input: BuildSnapshotInput): DashboardSnap
         : totalLegs > 0
           ? 'done'
           : 'standing_by';
-  let coordinatorConversationId = sanitizeConversationId(input.coordinatorConversationId);
+  let coordinatorConversationId: string | undefined;
   for (let i = logs.length - 1; i >= 0; i -= 1) {
     const candidate = sanitizeConversationId(logs[i]?.ownerConversationId);
     if (candidate) {
       coordinatorConversationId = candidate;
       break;
     }
+  }
+  if (!coordinatorConversationId) {
+    coordinatorConversationId = sanitizeConversationId(input.coordinatorConversationId);
   }
 
   members.push(
@@ -530,7 +548,7 @@ export function buildSnapshotFromState(input: BuildSnapshotInput): DashboardSnap
       lastMessage:
         alerts[0]?.title ??
         (lastLog
-          ? `最新第 #${lastLog.legIndex} 轮：${lastLog.improved ? '已晋升' : lastLog.status}。`
+          ? `最新第 #${isFiniteNumber(lastLog.legIndex) ? lastLog.legIndex : totalLegs} 轮：${lastLog.improved ? '已晋升' : lastLog.status}。`
           : '等待接力轮次启动。'),
       legsCount: totalLegs,
       promotedCount: promotedLegs,
@@ -541,7 +559,9 @@ export function buildSnapshotFromState(input: BuildSnapshotInput): DashboardSnap
 
   for (const workerId of sortedWorkerIds) {
     const memberId = `worker-${workerId}`;
-    const workerLogs = logs.filter((entry) => entry.workerId === workerId);
+    const workerLogs = logs.filter(
+      (entry) => (isFiniteNumber(entry.workerId) ? entry.workerId : 0) === workerId,
+    );
     const lastWorkerLog = workerLogs[workerLogs.length - 1];
     const promotedCount = workerLogs.filter((entry) => entry.improved).length;
     const wipedCount = workerLogs.filter((entry) => entry.wiped).length;

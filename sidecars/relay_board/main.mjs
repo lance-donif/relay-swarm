@@ -44,7 +44,7 @@ function hasWindowsDrivePrefix(value) {
 function isValidAbsoluteDir(raw) {
   if (typeof raw !== 'string') return false;
   if (raw.length === 0 || raw.trim() !== raw) return false;
-  if (/[\0,;]/.test(raw)) return false;
+  if (/[\0\r\n,;]/.test(raw)) return false;
   if (/\$\{[^}]+\}/.test(raw) || /%[^%]+%/.test(raw)) return false;
   const winDrive = hasWindowsDrivePrefix(raw);
   const posixAbs = raw.startsWith('/');
@@ -279,8 +279,6 @@ export async function startRelayBoardSidecar() {
     'GET',
   );
 
-  await app.run();
-
   let shuttingDown = false;
   let stopParentWatchdog = () => {};
   const shutdown = () => {
@@ -288,15 +286,18 @@ export async function startRelayBoardSidecar() {
     shuttingDown = true;
     stopParentWatchdog();
     tracker.close();
-    void app.close().finally(() => {
+    void app.close().catch(() => {}).finally(() => {
       process.exit(0);
     });
   };
 
-  stopParentWatchdog = startParentExitWatchdog(shutdown);
-
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
+
+  await app.run();
+  if (!shuttingDown) {
+    stopParentWatchdog = startParentExitWatchdog(shutdown);
+  }
 
   return { app, tracker, dataDir: defaultDataDir };
 }
@@ -306,8 +307,8 @@ function isDirectMain() {
   if (!entry) return false;
   try {
     const selfPath = fileURLToPath(import.meta.url);
-    const resolvedSelf = resolve(selfPath);
-    const resolvedEntry = resolve(entry);
+    const resolvedSelf = realpathSync(resolve(selfPath));
+    const resolvedEntry = realpathSync(resolve(entry));
     return process.platform === 'win32'
       ? resolvedSelf.toLowerCase() === resolvedEntry.toLowerCase()
       : resolvedSelf === resolvedEntry;

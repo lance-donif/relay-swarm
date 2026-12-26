@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-const UNEXPANDED_VAR_RE = /\$\{[^}]+\}|%[^%]+%/;
+const UNEXPANDED_VAR_RE = /\$\{[A-Za-z_][A-Za-z0-9_]*\}|%[A-Za-z_][A-Za-z0-9_()]*%/;
 const DATA_DIR_ENV_KEYS = new Set(['RELAY_SWARM_DATA_DIR', 'PLUGIN_DATA']);
 
 export function sanitizeDataDirEnv(env = process.env) {
@@ -23,8 +24,13 @@ export function sanitizeDataDirEnv(env = process.env) {
 }
 
 function hasNonEmptyEnv(name) {
-  const value = process.env[name];
-  return typeof value === 'string' && value.trim().length > 0;
+  const target = name.toUpperCase();
+  for (const key of Object.keys(process.env)) {
+    if (key.toUpperCase() !== target) continue;
+    const value = process.env[key];
+    if (typeof value === 'string' && value.trim().length > 0) return true;
+  }
+  return false;
 }
 
 /**
@@ -69,9 +75,15 @@ function runChildAndExit(command, args) {
     env: process.env,
   });
 
+  let childExited = false;
+  child.on('exit', () => {
+    childExited = true;
+  });
   const forwardSignal = (signal) => {
     try {
-      if (!child.killed) child.kill(signal);
+      if (!childExited && child.exitCode === null && child.signalCode === null) {
+        child.kill(signal);
+      }
     } catch {
       // Child already exited.
     }
@@ -86,7 +98,7 @@ function runChildAndExit(command, args) {
 
   child.on('close', (code, signal) => {
     if (signal) {
-      process.exit(1);
+      process.exit(128 + (os.constants.signals[signal] ?? 0));
     }
     process.exit(code ?? 0);
   });
@@ -94,9 +106,12 @@ function runChildAndExit(command, args) {
 
 function isDirectExecution() {
   try {
-    const modulePath = fileURLToPath(import.meta.url);
+    const modulePath = fs.realpathSync(fileURLToPath(import.meta.url));
     if (!process.argv[1]) return false;
-    return path.resolve(process.argv[1]).toLowerCase() === path.resolve(modulePath).toLowerCase();
+    const entryPath = fs.realpathSync(path.resolve(process.argv[1]));
+    return process.platform === 'win32'
+      ? entryPath.toLowerCase() === modulePath.toLowerCase()
+      : entryPath === modulePath;
   } catch {
     return false;
   }
@@ -110,8 +125,14 @@ if (isDirectExecution()) {
   if (!hasNonEmptyEnv('RELAY_SWARM_DATA_DIR') && !hasNonEmptyEnv('PLUGIN_DATA')) {
     const derived = deriveCodexPluginDataDir(pluginRoot);
     if (derived) {
-      fs.mkdirSync(derived, { recursive: true });
-      process.env.PLUGIN_DATA = derived;
+      try {
+        fs.mkdirSync(derived, { recursive: true });
+        process.env.PLUGIN_DATA = derived;
+      } catch (err) {
+        process.stderr.write(
+          `[relay-swarm-codex-mcp] Warning: failed to create derived PLUGIN_DATA (${derived}): ${err instanceof Error ? err.message : String(err)}\n`,
+        );
+      }
     }
   }
 

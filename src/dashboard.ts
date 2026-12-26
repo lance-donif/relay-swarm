@@ -58,7 +58,8 @@ function formatScore(value: number | undefined | null): string {
 
 function formatDelta(value: number | undefined | null): string {
   if (typeof value !== 'number' || !Number.isFinite(value)) return '';
-  const rounded = Number.isInteger(value) ? String(value) : value.toFixed(1);
+  const rawRounded = Number.isInteger(value) ? String(value) : value.toFixed(1);
+  const rounded = rawRounded === '-0' || rawRounded === '-0.0' ? rawRounded.slice(1) : rawRounded;
   return value > 0 ? `+${rounded}` : rounded;
 }
 
@@ -793,7 +794,7 @@ function flatTopHexPoints(cx: number, cy: number, r: number): string {
 }
 
 function hexStrokeForStatus(status: PanelMemberStatus, hasPromoted: boolean, isCoordinator: boolean, hasAlerts: boolean): string {
-  if (isCoordinator) return hasAlerts || status === 'needs_you' ? '#4ade80' : '#4ade80';
+  if (isCoordinator) return hasAlerts || status === 'needs_you' ? '#f59e0b' : '#4ade80';
   switch (status) {
     case 'done':
       return '#4ade80';
@@ -2862,7 +2863,10 @@ export function renderDashboardHtml(
         var s = typeof v === 'string' ? v.trim() : '';
         if (!s) return '';
         if (s.indexOf('<svg ') !== 0 || s.lastIndexOf('</svg>') !== s.length - 6) return '';
-        if (/<script\\b|<foreignObject\\b|<iframe\\b|<object\\b|<embed\\b|\\bon[a-z]+\\s*=|javascript:|vbscript:|data:text\\/html/i.test(s)) return '';
+        var svgOpens = s.match(/<svg\\b/gi);
+        var svgCloses = s.match(/<\\/svg>/gi);
+        if (!svgOpens || svgOpens.length !== 1 || !svgCloses || svgCloses.length !== 1) return '';
+        if (/<script\\b|<foreignObject\\b|<iframe\\b|<object\\b|<embed\\b|<a\\b|<form\\b|<style\\b|<animate\\b|<set\\b|<meta\\b|\\bon[a-z]+\\s*=|\\b(?:href|xlink:href|action)\\s*=|javascript:|vbscript:|data:text\\/html/i.test(s)) return '';
         return s;
       }
 
@@ -2899,7 +2903,8 @@ export function renderDashboardHtml(
 
       function fmtDelta(v) {
         if (typeof v !== 'number' || !isFinite(v)) return '';
-        var rounded = Math.floor(v) === v ? String(v) : v.toFixed(1);
+        var rawRounded = Math.floor(v) === v ? String(v) : v.toFixed(1);
+        var rounded = rawRounded === '-0' || rawRounded === '-0.0' ? rawRounded.slice(1) : rawRounded;
         return v > 0 ? '+' + rounded : rounded;
       }
 
@@ -3414,28 +3419,155 @@ export function renderDashboardHtml(
         );
       }
 
+      function fmtThreadStatusClient(status) {
+        if (status === 'done') return '已完成';
+        if (status === 'stalled') return '已停滞';
+        if (status === 'needs_you') return '待处理';
+        if (status === 'wiped') return '已擦除';
+        if (status === 'active') return '进行中';
+        return '待命中';
+      }
+
       function updateOverviewFromState(next) {
         if (!next || !panels.overview) return;
+        var isEmptyRun = isEmptyRunSnapshot(next);
+        var isActiveLive = !isEmptyRun && next.isLive === true;
+        var statusLabel = isEmptyRun ? '待启动' : (next.isLive === true ? '实时' : '快照');
+        var alerts = Array.isArray(next.alerts) ? next.alerts : [];
+        var threads = Array.isArray(next.threads) ? next.threads : [];
+
+        var goalTitle = panels.overview.querySelector('.goal-title');
+        if (goalTitle && typeof next.title === 'string') goalTitle.textContent = next.title;
+        var goalDesc = panels.overview.querySelector('.goal-desc');
+        if (goalDesc && typeof next.goal === 'string') goalDesc.textContent = next.goal;
+
+        var goalCardBody = panels.overview.querySelector('.goal-card-body');
+        var hasBest = typeof next.bestScore === 'number' && isFinite(next.bestScore);
+        var hasBaseline = typeof next.baselineScore === 'number' && isFinite(next.baselineScore);
+        var existingBadge = panels.overview.querySelector('.goal-score-badge');
+        if (hasBest || hasBaseline) {
+          var rawDelta = hasBest && hasBaseline
+            ? (next.direction === 'min' ? next.baselineScore - next.bestScore : next.bestScore - next.baselineScore)
+            : NaN;
+          var deltaBadgeText = isFinite(rawDelta)
+            ? fmtDelta(rawDelta)
+            : (next.metrics && next.metrics.totalDelta !== null && isFinite(next.metrics.totalDelta)
+              ? fmtDelta(next.metrics.totalDelta)
+              : '');
+          var deltaPillClass = isFinite(rawDelta) && rawDelta > 0
+            ? 'pill-green'
+            : (isFinite(rawDelta) && rawDelta < 0 ? 'pill-red' : 'pill-muted');
+          var badgeInner =
+            '<div class="score-badge-top">' +
+            '<span class="score-dir mono">' + escHtml(next.direction || 'max') + '</span>' +
+            (deltaBadgeText ? '<span class="pill ' + deltaPillClass + ' mono">' + escHtml(deltaBadgeText) + '</span>' : '') +
+            '</div>' +
+            '<div class="score-badge-vals mono">' +
+            '<span class="muted">' + escHtml(fmtScore(next.baselineScore)) + '</span>' +
+            '<span class="score-arrow" aria-hidden="true">&rarr;</span>' +
+            '<strong>' + escHtml(fmtScore(next.bestScore)) + '</strong>' +
+            '</div>';
+          if (existingBadge) {
+            existingBadge.innerHTML = badgeInner;
+          } else if (goalCardBody) {
+            var badgeDiv = document.createElement('div');
+            badgeDiv.className = 'goal-score-badge';
+            badgeDiv.setAttribute('aria-label', '得分演进');
+            badgeDiv.innerHTML = badgeInner;
+            goalCardBody.appendChild(badgeDiv);
+          }
+        } else if (existingBadge && existingBadge.parentNode) {
+          existingBadge.parentNode.removeChild(existingBadge);
+        }
+
         var summaryText = panels.overview.querySelector('.summary-text');
         if (summaryText && typeof next.promotedLegs === 'number' && typeof next.totalLegs === 'number') {
           summaryText.innerHTML = '<strong>' + escHtml(next.promotedLegs) + ' / ' + escHtml(next.totalLegs) + '</strong> 轮已晋升';
         }
-        var openEl = panels.overview.querySelector('.summary-open');
-        if (openEl && typeof next.openThreads === 'number') {
-          openEl.textContent = next.openThreads + ' 个进行中';
+        var summaryRight = panels.overview.querySelector('.summary-right');
+        if (summaryRight) {
+          var statusHtml = alerts.length > 0
+            ? '<button type="button" class="summary-alert-btn amber-text" data-scroll-target="needs-you-card"><span class="dot dot-amber"></span><span>' + escHtml(alerts.length) + ' 项待处理</span></button>'
+            : (isEmptyRun
+              ? '<span class="summary-healthy muted"><span class="dot dot-muted"></span><span>暂无运行</span></span>'
+              : '<span class="summary-healthy green-text"><span class="dot ' + 'dot-green"></span><span>' + '运行健康' + '</span></span>');
+          var openCount = typeof next.openThreads === 'number' ? next.openThreads : 0;
+          summaryRight.innerHTML =
+            statusHtml +
+            '<span class="summary-open muted">' + escHtml(openCount) + ' 个进行中</span>' +
+            '<span class="isolation-pill mono" title="成员间私聊隔离设置">allow_peer_chat: ' + (next.allowPeerChat ? 'true' : 'false') + '</span>';
         }
-        var scoreVals = panels.overview.querySelector('.score-badge-vals');
-        if (scoreVals) {
-          scoreVals.innerHTML = '<span class="muted">' + escHtml(fmtScore(next.baselineScore)) + '</span><span class="score-arrow" aria-hidden="true">&rarr;</span><strong>' + escHtml(fmtScore(next.bestScore)) + '</strong>';
+
+        var threadListEl = panels.overview.querySelector('.thread-list');
+        if (threadListEl) {
+          var existingNeeds = document.getElementById('needs-you-card');
+          if (alerts.length > 0) {
+            var alertItemsHtml = alerts.map(function (alert) {
+              var jumpQuery = alert.memberId && alert.memberId !== 'coordinator'
+                ? '@' + alert.memberId
+                : (typeof alert.legNumber === 'number' && isFinite(alert.legNumber) ? '#' + alert.legNumber : '');
+              var legAttr = typeof alert.legNumber === 'number' && isFinite(alert.legNumber) ? String(alert.legNumber) : '';
+              return '<button type="button" class="alert-item ' + (alert.severity === 'error' ? 'alert-error' : 'alert-warning') + '" data-jump-board="' + escHtml(jumpQuery) + '" data-leg="' + escHtml(legAttr) + '">' +
+                '<span class="dot ' + (alert.severity === 'error' ? 'dot-red' : 'dot-amber') + '"></span>' +
+                '<span class="alert-copy"><span class="alert-title">' + escHtml(alert.title) + '</span><span class="alert-message">' + escHtml(alert.message) + '</span></span>' +
+                '<span class="chevron" aria-hidden="true">&rsaquo;</span></button>';
+            }).join('');
+            var needsHtml =
+              '<div class="alert-group-head"><span class="dot dot-amber"></span><span class="alert-group-title">需要你关注</span><span class="alert-group-count mono">' + escHtml(alerts.length) + '</span></div>' +
+              '<div class="alert-list">' + alertItemsHtml + '</div>';
+            if (existingNeeds) {
+              existingNeeds.innerHTML = needsHtml;
+            } else if (threadListEl.parentNode) {
+              var sec = document.createElement('section');
+              sec.id = 'needs-you-card';
+              sec.className = 'alert-group';
+              sec.setAttribute('aria-label', '需要关注');
+              sec.innerHTML = needsHtml;
+              threadListEl.parentNode.insertBefore(sec, threadListEl);
+            }
+          } else if (existingNeeds && existingNeeds.parentNode) {
+            existingNeeds.parentNode.removeChild(existingNeeds);
+          }
+
+          if (threads.length > 0) {
+            threadListEl.innerHTML = threads.map(function (thread) {
+              var total = Number(thread.total) || 0;
+              var completed = Number(thread.completed) || 0;
+              var pct = total > 0 ? Math.max(0, Math.min(100, Math.round((completed / total) * 100))) : 0;
+              var barClass = thread.status === 'done'
+                ? 'bar-green'
+                : (thread.status === 'stalled' || thread.status === 'needs_you'
+                  ? 'bar-amber'
+                  : (thread.status === 'wiped' ? 'bar-red' : 'bar-cyan'));
+              var jumpQuery = thread.memberId ? '@' + thread.memberId : '#' + thread.legNumber;
+              return '<article class="thread-card" role="button" tabindex="0" data-member="' + escHtml(thread.memberId) + '" data-leg="' + escHtml(thread.legNumber) + '" data-jump-board="' + escHtml(jumpQuery) + '" aria-label="在动态中查看 ' + escHtml(thread.title) + '">' +
+                '<div class="thread-main"><div class="thread-head">' +
+                '<div class="thread-title-wrap"><span class="dot ' + statusDotClassClient(thread.status) + '"></span>' +
+                '<span class="thread-title">' + escHtml(thread.title) + '</span>' +
+                '<span class="thread-status muted">' + escHtml(fmtThreadStatusClient(thread.status)) + '</span></div>' +
+                '<div class="thread-progress"><span class="progress-track"><span class="progress-fill ' + barClass + '" style="width:' + pct + '%"></span></span>' +
+                '<span class="mono muted thread-ratio">' + escHtml(completed) + '/' + escHtml(total) + '</span>' +
+                '<span class="chevron" aria-hidden="true">&rsaquo;</span></div></div>' +
+                '<p class="thread-desc">' + escHtml(thread.description) + '</p></div></article>';
+            }).join('');
+          } else {
+            threadListEl.innerHTML = '<div class="empty-card muted">尚未检测到接力记录。运行 <code class="inline-code">/relay-swarm &lt;task&gt;</code> 后此处会自动更新。</div>';
+          }
         }
-        var coordMsg = panels.overview.querySelector('.coordinator-msg');
-        if (coordMsg && Array.isArray(next.posts) && next.posts.length > 0) {
-          var latest = next.posts[next.posts.length - 1];
-          coordMsg.textContent = '#' + latest.legNumber + ' 来自 ' + latest.from + '：' + latest.summary;
-        }
-        if (Array.isArray(next.members)) {
-          var coordMember = next.members.find(function (m) { return m && m.id === 'coordinator'; });
+
+        if (Array.isArray(next.members) && next.members.length > 0) {
+          var coordMember = next.members.find(function (m) { return m && m.id === 'coordinator'; }) || next.members[0];
+          var workerMembers = next.members.filter(function (m) { return m && m.id !== 'coordinator'; });
           var coordCardEl = panels.overview.querySelector('.coordinator-card');
+          var coordMsg = panels.overview.querySelector('.coordinator-msg');
+          if (coordMsg) {
+            if (Array.isArray(next.posts) && next.posts.length > 0) {
+              var latest = next.posts[next.posts.length - 1];
+              coordMsg.textContent = '#' + latest.legNumber + ' 来自 ' + latest.from + '：' + latest.summary;
+            } else if (coordMember && coordMember.lastMessage) {
+              coordMsg.textContent = coordMember.lastMessage;
+            }
+          }
           if (coordCardEl && coordMember) {
             var nextCoordConv = typeof coordMember.conversationId === 'string' && coordMember.conversationId.trim()
               ? coordMember.conversationId.trim()
@@ -3447,40 +3579,38 @@ export function renderDashboardHtml(
             coordCardEl.setAttribute('title', nextCoordLabel);
             coordCardEl.setAttribute('aria-label', nextCoordLabel);
           }
-          var memberById = {};
-          next.members.forEach(function (m) {
-            if (m && m.id) memberById[m.id] = m;
-          });
-          panels.overview.querySelectorAll('[data-member-conv-tile]').forEach(function (tileEl) {
-            var tid = tileEl.getAttribute('data-member-conv-tile') || '';
-            var tm = memberById[tid];
-            if (!tm) return;
-            var tConv = typeof tm.conversationId === 'string' && tm.conversationId.trim()
-              ? tm.conversationId.trim()
-              : '';
-            if (tConv) tileEl.setAttribute('data-conv-id', tConv);
-            else tileEl.removeAttribute('data-conv-id');
-            tileEl.classList.toggle('is-no-conv', !tConv);
-            var tLbl = String(tm.label || ('@' + tid));
-            var tTitle = tConv ? '点击打开 ' + tLbl + ' 的对话' : tLbl + ' 暂无关联对话 ID';
-            tileEl.setAttribute('data-member-label', tLbl);
-            tileEl.setAttribute('title', tTitle);
-            tileEl.setAttribute('aria-label', tTitle);
-          });
+
+          var teamTilesEl = panels.overview.querySelector('.team-tiles');
+          if (teamTilesEl) {
+            var allSvg = next.allBeesSvg ? safeSvgMarkup(next.allBeesSvg) : '';
+            var allBtn = teamTilesEl.querySelector('[data-team-filter="all"]');
+            var allTileHtml = allBtn
+              ? allBtn.outerHTML
+              : '<button type="button" class="team-tile team-tile-active" data-team-filter="all" aria-pressed="true" title="显示全部成员"><span class="tile-avatar">' + allSvg + '</span><span class="tile-label">全部</span></button>';
+            var workerTilesHtml = workerMembers.map(function (m) {
+              var wConvId = typeof m.conversationId === 'string' && m.conversationId.trim() ? m.conversationId.trim() : '';
+              var wConvAttr = wConvId ? ' data-conv-id="' + escHtml(wConvId) + '"' : '';
+              var wLbl = String(m.label || ('@' + m.id));
+              var wTitle = wConvId ? '点击打开 ' + wLbl + ' 的对话' : wLbl + ' 暂无关联对话 ID';
+              return '<button type="button" class="team-tile' + (wConvId ? '' : ' is-no-conv') + '" data-member-conv-tile="' + escHtml(m.id) + '" data-member-label="' + escHtml(wLbl) + '"' + wConvAttr + ' title="' + escHtml(wTitle) + '" aria-label="' + escHtml(wTitle) + '">' +
+                '<span class="tile-avatar">' + safeSvgMarkup(m.avatarSvg) + '<span class="tile-status-dot dot ' + statusDotClassClient(m.status) + '"></span></span>' +
+                '<span class="tile-label">' + escHtml(wLbl) + '</span></button>';
+            }).join('');
+            teamTilesEl.innerHTML = allTileHtml + workerTilesHtml;
+          }
         }
+
         var tValues = panels.overview.querySelectorAll('.telemetry-value');
         if (tValues.length === 4 && next.metrics) {
           tValues[0].textContent = fmtPct(next.metrics.breakthroughRate);
           tValues[1].textContent = fmtPct(next.metrics.wipeRate);
+          tValues[1].classList.toggle('amber-text', Number(next.metrics.wipeRate) > 0);
           tValues[2].textContent = fmtDur(next.metrics.medianDurationMs);
           tValues[3].textContent =
             next.metrics.costPerImprovementUsd !== null && isFinite(next.metrics.costPerImprovementUsd)
               ? fmtUsd(next.metrics.costPerImprovementUsd)
               : '--';
         }
-        var isEmptyRun = isEmptyRunSnapshot(next);
-        var isActiveLive = !isEmptyRun && next.isLive === true;
-        var statusLabel = isEmptyRun ? '待启动' : (next.isLive === true ? '实时' : '快照');
         var liveEl = document.getElementById('live-indicator');
         if (liveEl) {
           liveEl.classList.toggle('is-live', isActiveLive);
@@ -3498,18 +3628,6 @@ export function renderDashboardHtml(
           }
           var gLabel = document.getElementById('graph-live-label');
           if (gLabel) gLabel.textContent = statusLabel;
-        }
-        var summaryHealthy = panels.overview.querySelector('.summary-healthy');
-        if (summaryHealthy && (!Array.isArray(next.alerts) || next.alerts.length === 0)) {
-          summaryHealthy.classList.toggle('muted', isEmptyRun);
-          summaryHealthy.classList.toggle('green-text', !isEmptyRun);
-          var sDot = summaryHealthy.querySelector('.dot');
-          if (sDot) {
-            sDot.classList.toggle('dot-muted', isEmptyRun);
-            sDot.classList.toggle('dot-green', !isEmptyRun);
-          }
-          var sSpans = summaryHealthy.querySelectorAll('span');
-          if (sSpans.length > 1) sSpans[1].textContent = isEmptyRun ? '暂无运行' : '运行健康';
         }
         updateBoardFromState(next);
         updateMembersFromState(next);
@@ -3688,8 +3806,8 @@ export function renderDashboardHtml(
           { x: -2 * dx, y: 0 }, { x: 2 * dx, y: 0 }
         ];
 
-        var coord = members.find(function (m) { return m.id === 'coordinator'; });
-        var workers = members.filter(function (m) { return m.id !== 'coordinator'; }).slice(0, slots.length);
+        var coord = members.find(function (m) { return m && m.id === 'coordinator'; });
+        var workers = members.filter(function (m) { return m && m.id !== 'coordinator'; }).slice(0, slots.length);
         var placed = [];
         var posById = {};
         if (coord) {
@@ -3759,7 +3877,7 @@ export function renderDashboardHtml(
           var beeX = (n.x - beeSize / 2).toFixed(1);
           var beeY = (isCoord ? n.y - 48 : n.y - 12).toFixed(1);
           var rawBee = safeSvgMarkup(beeMap[m.id] || m.avatarSvg || '');
-          var nestedBee = rawBee ? rawBee.replace('<svg ', '<svg x="' + beeX + '" y="' + beeY + '" width="' + beeSize + '" height="' + beeSize + '" ') : '';
+          var nestedBee = rawBee ? rawBee.replace('<svg ', '<svg x="' + beeX + '" y="' + beeY + '" ') : '';
           var nConvId = typeof m.conversationId === 'string' && m.conversationId.trim() ? m.conversationId.trim() : '';
           var nConvAttr = nConvId ? ' data-conv-id="' + gEsc(nConvId) + '"' : '';
           var nNoConvClass = nConvId ? '' : ' is-no-conv';

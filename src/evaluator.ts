@@ -26,8 +26,6 @@ export interface IsolatedEvalParams {
 
 const SENSITIVE_ENV_KEY_RE =
   /(?:_TOKEN|_KEY|_SECRET|_PASSWORD|_CREDENTIAL|^(?:ANTHROPIC|OPENAI|CLAUDE|GEMINI|CODEX|AWS_SECRET|AWS_SESSION|GITHUB_TOKEN|HF_TOKEN|API_KEY))/i;
-const PRESERVED_ENV_KEY_RE =
-  /^(?:PATH|SYSTEMROOT|WINDIR|TEMP|TMP|TMPDIR|HOME|USERPROFILE|HOMEDRIVE|HOMEPATH|PATHEXT|COMSPEC|LANG|LC_.*|OS|PROCESSOR_.*|NUMBER_OF_PROCESSORS|NODE_.*|BUN_.*)$/i;
 
 export function buildSanitizedEnv(
   baseEnv: NodeJS.ProcessEnv = process.env,
@@ -36,7 +34,7 @@ export function buildSanitizedEnv(
   const filtered: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(baseEnv)) {
     if (value === undefined) continue;
-    if (PRESERVED_ENV_KEY_RE.test(key) || !SENSITIVE_ENV_KEY_RE.test(key)) {
+    if (!SENSITIVE_ENV_KEY_RE.test(key)) {
       filtered[key] = value;
     }
   }
@@ -80,9 +78,10 @@ function createTailBuffer(maxBytes: number): TailBuffer {
 
       if (chunk.byteLength >= maxBytes) {
         // Copy only the retained tail so an oversized chunk can be GC'd.
+        const wasOverflow = chunk.byteLength > maxBytes || totalBytes > 0;
         chunks = [Buffer.from(chunk.subarray(chunk.byteLength - maxBytes))];
         totalBytes = maxBytes;
-        truncated = true;
+        if (wasOverflow) truncated = true;
         return;
       }
 
@@ -646,7 +645,13 @@ export async function runIsolatedEval(params: IsolatedEvalParams): Promise<EvalR
         };
       }
 
-      if (!fs.existsSync(srcPath)) {
+      let srcStat: fs.Stats | null = null;
+      try {
+        srcStat = fs.lstatSync(srcPath);
+      } catch {
+        srcStat = null;
+      }
+      if (!srcStat) {
         return {
           score: Number.NaN,
           rawOutput: "",
@@ -655,6 +660,17 @@ export async function runIsolatedEval(params: IsolatedEvalParams): Promise<EvalR
           exitCode: -1,
           tampered: false,
           error: `Declared artifact path not found: ${relPath}`,
+        };
+      }
+      if (srcStat.isSymbolicLink()) {
+        return {
+          score: Number.NaN,
+          rawOutput: "",
+          stderr: "",
+          durationMs: Date.now() - startedAt,
+          exitCode: -1,
+          tampered: true,
+          error: `Artifact path must not be a symlink: ${relPath}`,
         };
       }
 
@@ -830,7 +846,7 @@ export async function runIsolatedEval(params: IsolatedEvalParams): Promise<EvalR
 
       if (params.signal) {
         abortListener = () => {
-          if (settled || canceled) return;
+          if (settled || canceled || timedOut) return;
           canceled = true;
           triggerTermination();
         };
@@ -867,7 +883,7 @@ export async function runIsolatedEval(params: IsolatedEvalParams): Promise<EvalR
     const effectiveExitCode =
       execResult.timedOut || execResult.canceled ? -1 : execResult.exitCode;
     let score: number;
-    if (effectiveExitCode !== 0) {
+    if (effectiveExitCode !== 0 || tampered) {
       score = Number.NaN;
       if (!error) {
         error = `Evaluation command exited with non-zero status ${effectiveExitCode}.`;

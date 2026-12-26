@@ -668,7 +668,7 @@ export function makeNicheKey(descriptor: BehaviorDescriptor): string {
   const arch = descriptor.architectureTag.trim() || 'default';
   const complexity = String(descriptor.complexityBucket).trim() || 'default';
   const cost = String(descriptor.costBucket).trim() || 'default';
-  return `${arch}::${complexity}::${cost}`;
+  return JSON.stringify([arch, complexity, cost]);
 }
 
 /**
@@ -777,7 +777,12 @@ export class MapElitesArchive {
     const normalized: MapElitesEntry = {
       ...entry,
       descriptor: { ...entry.descriptor },
-      childrenCount: entry.childrenCount ?? 0,
+      childrenCount:
+        typeof entry.childrenCount === 'number' &&
+        Number.isFinite(entry.childrenCount) &&
+        entry.childrenCount > 0
+          ? Math.floor(entry.childrenCount)
+          : 0,
     };
 
     if (!existing) {

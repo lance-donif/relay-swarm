@@ -1,19 +1,32 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
 ENTRYPOINT="$SCRIPT_DIR/../src/mcp-server.ts"
+
+trim_ws() {
+  local val="$1"
+  val="${val#"${val%%[![:space:]]*}"}"
+  val="${val%"${val##*[![:space:]]}"}"
+  printf '%s' "$val"
+}
 
 # Guard against literal unexpanded ${...} or empty data-dir env vars so
 # resolveDataDir() never creates a directory literally named "${PLUGIN_DATA}".
 if [ -n "${RELAY_SWARM_DATA_DIR+x}" ]; then
-  trimmed_relay_dir="$(printf '%s' "$RELAY_SWARM_DATA_DIR" | xargs)"
+  trimmed_relay_dir="$(trim_ws "$RELAY_SWARM_DATA_DIR")"
   if [ -z "$trimmed_relay_dir" ] || [[ "$trimmed_relay_dir" == *'${'*'}'* ]]; then
     unset RELAY_SWARM_DATA_DIR
   fi
 fi
 if [ -n "${PLUGIN_DATA+x}" ]; then
-  trimmed_plugin_data="$(printf '%s' "$PLUGIN_DATA" | xargs)"
+  trimmed_plugin_data="$(trim_ws "$PLUGIN_DATA")"
   if [ -z "$trimmed_plugin_data" ] || [[ "$trimmed_plugin_data" == *'${'*'}'* ]]; then
     unset PLUGIN_DATA
   fi

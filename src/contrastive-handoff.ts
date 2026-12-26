@@ -496,7 +496,10 @@ export class NegativeLedger {
 
 function formatNumber(value: number): string {
   if (!Number.isFinite(value)) return String(value);
-  return Number.isInteger(value) ? String(value) : value.toFixed(4).replace(/\.?0+$/, '');
+  if (Object.is(value, -0)) return '0';
+  if (Number.isInteger(value)) return String(value);
+  const formatted = value.toFixed(4).replace(/\.?0+$/, '');
+  return formatted === '-0' ? '0' : formatted;
 }
 
 function formatDelta(deltaScore: number): string {

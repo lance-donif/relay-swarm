@@ -19,28 +19,44 @@ interface CliArgs {
 
 function parseArgs(argv: readonly string[]): CliArgs {
   const args: CliArgs = {};
+  const parsePort = (val: string): number => {
+    if (!/^\d+$/.test(val)) throw new Error(`Invalid port: ${val}`);
+    const parsed = Number(val);
+    if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) {
+      throw new Error(`Invalid port: ${val}`);
+    }
+    return parsed;
+  };
+  const nextVal = (flag: string, i: number): string => {
+    const val = argv[i + 1];
+    if (!val || val.startsWith('--')) throw new Error(`Missing value for ${flag}`);
+    return val;
+  };
 
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
+    if (!token) continue;
     if (token === '--data-dir') {
-      const val = argv[i + 1];
+      args.dataDir = nextVal(token, i);
+      i += 1;
+    } else if (token.startsWith('--data-dir=')) {
+      const val = token.slice('--data-dir='.length);
       if (!val) throw new Error('Missing value for --data-dir');
       args.dataDir = val;
-      i += 1;
     } else if (token === '--port') {
-      const val = argv[i + 1];
-      if (!val) throw new Error('Missing value for --port');
-      const parsed = Number.parseInt(val, 10);
-      if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) {
-        throw new Error(`Invalid port: ${val}`);
-      }
-      args.port = parsed;
+      args.port = parsePort(nextVal(token, i));
       i += 1;
+    } else if (token.startsWith('--port=')) {
+      const val = token.slice('--port='.length);
+      if (!val) throw new Error('Missing value for --port');
+      args.port = parsePort(val);
     } else if (token === '--out') {
-      const val = argv[i + 1];
+      args.out = nextVal(token, i);
+      i += 1;
+    } else if (token.startsWith('--out=')) {
+      const val = token.slice('--out='.length);
       if (!val) throw new Error('Missing value for --out');
       args.out = val;
-      i += 1;
     }
   }
 
@@ -70,9 +86,16 @@ async function main(): Promise<void> {
   const shutdown = (): void => {
     if (shuttingDown) return;
     shuttingDown = true;
-    void handle.close().then(() => {
-      process.exit(0);
-    });
+    void handle.close().then(
+      () => {
+        process.exit(0);
+      },
+      (err: unknown) => {
+        const message = err instanceof Error ? err.message : String(err);
+        process.stderr.write(`Error: ${message}\n`);
+        process.exit(1);
+      },
+    );
   };
 
   process.on('SIGINT', shutdown);

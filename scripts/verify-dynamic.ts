@@ -817,11 +817,17 @@ class McpClient {
   private readonly proc: ChildProcessWithoutNullStreams;
   private buffer = '';
   private nextId = 1;
-  private readonly pending = new Map<string | number, (msg: JsonRpcLine) => void>();
+  private readonly pending = new Map<
+    string | number,
+    { resolve: (msg: JsonRpcLine) => void; reject: (err: Error) => void }
+  >();
   public readonly allStdoutLines: string[] = [];
 
   constructor(dataDir: string) {
-    this.proc = spawn(process.execPath, [path.join(PLUGIN_ROOT, 'src', 'mcp-server.ts')], {
+    const stripArgs = process.execArgv.includes('--experimental-strip-types')
+      ? ['--experimental-strip-types']
+      : [];
+    this.proc = spawn(process.execPath, [...stripArgs, path.join(PLUGIN_ROOT, 'src', 'mcp-server.ts')], {
       cwd: PLUGIN_ROOT,
       env: { ...process.env, RELAY_SWARM_DATA_DIR: dataDir },
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -840,33 +846,52 @@ class McpClient {
         try {
           parsed = JSON.parse(raw) as JsonRpcLine;
         } catch {
-          throw new Error(`Non-JSON line on MCP stdout: ${raw}`);
+          const err = new Error(`Non-JSON line on MCP stdout: ${raw}`);
+          for (const entry of this.pending.values()) entry.reject(err);
+          this.pending.clear();
+          return;
         }
-        assert.equal(parsed.jsonrpc, '2.0', `Invalid jsonrpc version on stdout: ${raw}`);
+        if (parsed.jsonrpc !== '2.0') {
+          const err = new Error(`Invalid jsonrpc version on stdout: ${raw}`);
+          for (const entry of this.pending.values()) entry.reject(err);
+          this.pending.clear();
+          return;
+        }
         if (parsed.id !== undefined && parsed.id !== null) {
-          const cb = this.pending.get(parsed.id);
-          if (cb) {
+          const entry = this.pending.get(parsed.id);
+          if (entry) {
             this.pending.delete(parsed.id);
-            cb(parsed);
+            entry.resolve(parsed);
           }
         } else if (this.pending.has('__null__')) {
-          const cb = this.pending.get('__null__');
+          const entry = this.pending.get('__null__');
           this.pending.delete('__null__');
-          cb?.(parsed);
+          entry?.resolve(parsed);
         }
       }
     });
   }
 
   sendRaw(line: string, waitForNullId = false): Promise<JsonRpcLine> {
+    if (!waitForNullId) {
+      this.proc.stdin.write(`${line}\n`);
+      return Promise.resolve({ jsonrpc: '2.0' });
+    }
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`Timeout waiting for MCP response to: ${line}`)), 10_000);
-      if (waitForNullId) {
-        this.pending.set('__null__', (msg) => {
+      const timer = setTimeout(() => {
+        this.pending.delete('__null__');
+        reject(new Error(`Timeout waiting for MCP response to: ${line}`));
+      }, 10_000);
+      this.pending.set('__null__', {
+        resolve: (msg) => {
           clearTimeout(timer);
           resolve(msg);
-        });
-      }
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
       this.proc.stdin.write(`${line}\n`);
     });
   }
@@ -878,9 +903,15 @@ class McpClient {
         this.pending.delete(id);
         reject(new Error(`Timeout waiting for MCP method ${method}`));
       }, 10_000);
-      this.pending.set(id, (msg) => {
-        clearTimeout(timer);
-        resolve(msg);
+      this.pending.set(id, {
+        resolve: (msg) => {
+          clearTimeout(timer);
+          resolve(msg);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
       });
       this.proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
     });
@@ -1054,7 +1085,7 @@ async function suite7Rounds1To8(): Promise<void> {
       fs.writeFileSync(path.join(ws, 'main.txt'), 'ok\n');
 
       const resEq = await runIsolatedEval({
-        evalCommand: 'node -e "process.stdout.write(\'SCORE=1\\n\' + \'x\'.repeat(4000) + \'\\nSCORE=77.5\\n\');"',
+        evalCommand: `"${process.execPath}" -e "process.stdout.write('SCORE=1\\n' + 'x'.repeat(4000) + '\\nSCORE=77.5\\n');"`, 
         workspaceDir: ws,
         artifactPaths: ['main.txt'],
         maxOutputBytes: 256,
@@ -1065,7 +1096,7 @@ async function suite7Rounds1To8(): Promise<void> {
       assert.ok(resEq.rawOutput.includes('[...output truncated to last 256 bytes...]'));
 
       const resJson = await runIsolatedEval({
-        evalCommand: 'node -e "process.stdout.write(\'{\\"score\\":1}\\n\' + \'y\'.repeat(4000) + \'\\n{\\"score\\":91.25}\\n\');"',
+        evalCommand: `"${process.execPath}" -e "process.stdout.write(JSON.stringify({score:1}) + '\\n' + 'y'.repeat(4000) + '\\n' + JSON.stringify({score:91.25}) + '\\n');"`, 
         workspaceDir: ws,
         artifactPaths: ['main.txt'],
         maxOutputBytes: 256,

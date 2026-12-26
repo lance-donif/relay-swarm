@@ -15,11 +15,23 @@ import fs from 'node:fs';
 import { evaluateHook } from './codex-hook-core.mjs';
 
 function diagnostic(message) {
-  process.stderr.write(`[relay-swarm-codex-hook] ${message}\n`);
+  try {
+    fs.writeSync(2, `[relay-swarm-codex-hook] ${message}\n`);
+  } catch {
+    // Ignore closed stderr pipe.
+  }
 }
 
 function respond(output) {
-  fs.writeSync(1, `${JSON.stringify(output)}\n`);
+  try {
+    const buf = Buffer.from(`${JSON.stringify(output)}\n`, 'utf8');
+    let offset = 0;
+    while (offset < buf.length) {
+      offset += fs.writeSync(1, buf, offset, buf.length - offset);
+    }
+  } catch (err) {
+    diagnostic(`Failed to write hook output: ${err instanceof Error ? err.message : String(err)}`);
+  }
   process.exit(0);
 }
 

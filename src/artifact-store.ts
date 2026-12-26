@@ -2,16 +2,21 @@ import { createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync,
   copyFileSync,
+  closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
+  statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, isAbsolute, join, normalize, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
 import type { ArtifactSnapshot, OptimizationDirection } from './types.ts';
 import { isBetterScore } from './types.ts';
 
@@ -115,6 +120,54 @@ function makeTreeReadOnly(rootDir: string): void {
   }
 }
 
+function isContainedInDir(rootDir: string, candidatePath: string): boolean {
+  const rel = relative(rootDir, candidatePath);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+function withStoreLock<T>(storeDir: string, fn: () => T): T {
+  mkdirSync(storeDir, { recursive: true });
+  const lockPath = join(storeDir, '.pool.lock');
+  const deadline = Date.now() + 5000;
+  let fd: number | null = null;
+  while (fd === null) {
+    try {
+      fd = openSync(lockPath, 'wx');
+      writeFileSync(fd, String(process.pid), 'utf8');
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'EEXIST') throw err;
+      try {
+        const ageMs = Date.now() - statSync(lockPath).mtimeMs;
+        if (ageMs > 10_000) {
+          unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() > deadline) {
+        throw new Error(`Timed out acquiring ArtifactStore lock at ${lockPath}`);
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      closeSync(fd);
+    } catch {
+      // ignore
+    }
+    try {
+      unlinkSync(lockPath);
+    } catch {
+      // ignore
+    }
+  }
+}
+
 function normalizeZero(n: number): number {
   return Object.is(n, -0) ? 0 : n;
 }
@@ -138,11 +191,30 @@ function parsePoolIndex(raw: string): PoolIndex | null {
     if (typeof item !== 'object' || item === null || Array.isArray(item)) {
       return null;
     }
-    const entry = item as { id?: unknown; score?: unknown };
+    const entry = item as {
+      id?: unknown;
+      score?: unknown;
+      artifactPaths?: unknown;
+      fileHashes?: unknown;
+      snapshotDir?: unknown;
+      createdAt?: unknown;
+    };
     if (typeof entry.id !== 'string' || entry.id.trim().length === 0) {
       return null;
     }
     if (typeof entry.score !== 'number' || !Number.isFinite(entry.score)) {
+      return null;
+    }
+    if (
+      !Array.isArray(entry.artifactPaths) ||
+      !entry.artifactPaths.every((ap) => typeof ap === 'string')
+    ) {
+      return null;
+    }
+    if (typeof entry.fileHashes !== 'object' || entry.fileHashes === null || Array.isArray(entry.fileHashes)) {
+      return null;
+    }
+    if (typeof entry.snapshotDir !== 'string' || typeof entry.createdAt !== 'string') {
       return null;
     }
     entry.score = normalizeZero(entry.score);
@@ -316,6 +388,9 @@ export class ArtifactStore {
       if (!existsSync(abs)) {
         throw new Error(`Artifact path not found in sourceDir: ${rel}`);
       }
+      if (!isContainedInDir(realpathSync(absSourceDir), realpathSync(abs))) {
+        throw new Error(`Artifact path escapes sourceDir via symlink: ${rawEntry}`);
+      }
       const stat = lstatSync(abs);
       if (stat.isFile()) {
         resolvedFiles.add(rel);
@@ -345,9 +420,16 @@ export class ArtifactStore {
     mkdirSync(snapshotDir, { recursive: true });
 
     const fileHashes: Record<string, string> = {};
+    const realSourceRoot = realpathSync(absSourceDir);
     for (const relPath of orderedPaths) {
       const srcFile = resolve(absSourceDir, relPath);
+      if (!isContainedInDir(realSourceRoot, realpathSync(srcFile))) {
+        throw new Error(`Artifact path escapes sourceDir via symlink: ${relPath}`);
+      }
       const dstFile = resolve(snapshotDir, relPath);
+      if (!isContainedInDir(snapshotDir, dstFile)) {
+        throw new Error(`Artifact destination escapes snapshotDir: ${relPath}`);
+      }
       mkdirSync(dirname(dstFile), { recursive: true });
       copyFileSync(srcFile, dstFile);
       fileHashes[relPath] = sha256File(dstFile);
@@ -374,27 +456,29 @@ export class ArtifactStore {
     // sharing storeDir do not overwrite each other's published snapshots.
     // Only merge prior in-memory entries whose snapshotDir still exists on disk so
     // snapshots deleted by a concurrent pruneOldSnapshots() are never resurrected.
-    const priorInMemory = [...this.history];
-    if (existsSync(this.poolPath) || existsSync(this.poolBackupPath)) {
-      this.reload();
-    }
-    const seenIds = new Set(this.history.map((s) => s.id));
-    for (const existing of priorInMemory) {
-      if (
-        !seenIds.has(existing.id) &&
-        typeof existing.snapshotDir === 'string' &&
-        existing.snapshotDir.length > 0 &&
-        existsSync(existing.snapshotDir)
-      ) {
-        this.history.push(existing);
-        seenIds.add(existing.id);
+    withStoreLock(this.storeDir, () => {
+      const priorInMemory = [...this.history];
+      if (existsSync(this.poolPath) || existsSync(this.poolBackupPath)) {
+        this.reload();
       }
-    }
-    if (!seenIds.has(snapshot.id)) {
-      this.history.push(snapshot);
-    }
-    this.recomputeIndex();
-    this.persistIndex();
+      const seenIds = new Set(this.history.map((s) => s.id));
+      for (const existing of priorInMemory) {
+        if (
+          !seenIds.has(existing.id) &&
+          typeof existing.snapshotDir === 'string' &&
+          existing.snapshotDir.length > 0 &&
+          existsSync(existing.snapshotDir)
+        ) {
+          this.history.push(existing);
+          seenIds.add(existing.id);
+        }
+      }
+      if (!seenIds.has(snapshot.id)) {
+        this.history.push(snapshot);
+      }
+      this.recomputeIndex();
+      this.persistIndex();
+    });
     return snapshot;
   }
 
@@ -493,6 +577,12 @@ export class ArtifactStore {
     for (const relPath of snapshot.artifactPaths) {
       const srcFile = resolve(snapshot.snapshotDir, relPath);
       const dstFile = resolve(absTarget, relPath);
+      if (!isContainedInDir(snapshot.snapshotDir, srcFile)) {
+        throw new Error(`Artifact source escapes snapshotDir: ${relPath}`);
+      }
+      if (!isContainedInDir(absTarget, dstFile)) {
+        throw new Error(`Artifact destination escapes targetDir: ${relPath}`);
+      }
       mkdirSync(dirname(dstFile), { recursive: true });
       copyFileSync(srcFile, dstFile);
       safeChmod(dstFile, 0o644);
@@ -517,6 +607,7 @@ export class ArtifactStore {
       const expectedHash = snapshot.fileHashes[relPath];
       if (!expectedHash) return false;
       const filePath = resolve(snapshot.snapshotDir, relPath);
+      if (!isContainedInDir(snapshot.snapshotDir, filePath)) return false;
       if (!existsSync(filePath)) return false;
       try {
         if (!lstatSync(filePath).isFile()) return false;
@@ -540,37 +631,44 @@ export class ArtifactStore {
       throw new Error(`keepCount must be an integer >= 1, got ${String(limit)}`);
     }
 
-    if (existsSync(this.poolPath) || existsSync(this.poolBackupPath)) {
-      this.reload();
-    }
-
-    const keepIds = new Set<string>();
-    if (this.bestArtifactId) {
-      keepIds.add(this.bestArtifactId);
-    }
-    for (const snap of this.getTopK(limit)) {
-      keepIds.add(snap.id);
-    }
-
-    const kept: ArtifactSnapshot[] = [];
-    const toPrune: ArtifactSnapshot[] = [];
-    for (const snap of this.history) {
-      if (keepIds.has(snap.id)) {
-        kept.push(snap);
-      } else {
-        toPrune.push(snap);
+    const toPrune = withStoreLock(this.storeDir, () => {
+      if (existsSync(this.poolPath) || existsSync(this.poolBackupPath)) {
+        this.reload();
       }
-    }
+
+      const keepIds = new Set<string>();
+      if (this.bestArtifactId) {
+        keepIds.add(this.bestArtifactId);
+      }
+      for (const snap of this.getTopK(limit)) {
+        keepIds.add(snap.id);
+      }
+
+      const kept: ArtifactSnapshot[] = [];
+      const pruned: ArtifactSnapshot[] = [];
+      for (const snap of this.history) {
+        if (keepIds.has(snap.id)) {
+          kept.push(snap);
+        } else {
+          pruned.push(snap);
+        }
+      }
+
+      if (pruned.length === 0) {
+        return pruned;
+      }
+
+      // Persist the pruned index BEFORE deleting snapshot directories so concurrent
+      // reload()/publish() calls never observe dangling references.
+      this.history = kept;
+      this.recomputeIndex();
+      this.persistIndex();
+      return pruned;
+    });
 
     if (toPrune.length === 0) {
       return 0;
     }
-
-    // Persist the pruned index BEFORE deleting snapshot directories so concurrent
-    // reload()/publish() calls never observe dangling references.
-    this.history = kept;
-    this.recomputeIndex();
-    this.persistIndex();
 
     for (const snap of toPrune) {
       const targetDir = resolve(snap.snapshotDir || join(this.snapshotsDir, snap.id));

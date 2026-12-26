@@ -317,8 +317,15 @@ function extractJsEdges(
     }
   };
 
-  // Static import ... from '...'
-  const importFromRe = /\bimport\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/g;
+  // Side-effect import '...'
+  const sideEffectImportRe = /\bimport\s+['"]([^'"]+)['"]/g;
+  for (const match of cleaned.matchAll(sideEffectImportRe)) {
+    const spec = match[1];
+    if (spec) record('import', spec);
+  }
+
+  // Static import ... from '...' (disallow ';' so matches never span statements)
+  const importFromRe = /\bimport\s+(?:type\s+)?[^;]*?\s+from\s+['"]([^'"]+)['"]/g;
   for (const match of cleaned.matchAll(importFromRe)) {
     const spec = match[1];
     if (spec) record('import', spec);
@@ -509,7 +516,22 @@ function extractManifestEdges(
         break;
       }
     }
-    if (!absTarget) return;
+    if (!absTarget) {
+      if (
+        rawValue.includes('${PLUGIN_ROOT}') ||
+        rawValue.includes('%PLUGIN_ROOT%') ||
+        rawValue.includes('${extensionPath}') ||
+        /^(?:\.\/)?(?:scripts|src|sidecars|rules)\//.test(normalized)
+      ) {
+        broken.push({
+          from: fromFile,
+          specifier,
+          kind: 'manifest-ref',
+          attemptedPath: normalized,
+        });
+      }
+      return;
+    }
 
     if (isFile(absTarget)) {
       const targetRel = relPosix(repoRoot, absTarget);
@@ -533,17 +555,22 @@ function extractManifestEdges(
   };
 
   for (const raw of rawStrings) {
-    checkCandidate(raw, raw);
-    if (
-      raw.includes('${PLUGIN_ROOT}') ||
-      raw.includes('%PLUGIN_ROOT%') ||
-      raw.includes('./') ||
-      /(?:^|\s)(?:scripts|src|sidecars|rules)[/\\]/.test(raw)
-    ) {
-      for (const token of extractPathsFromCommandString(raw)) {
-        checkCandidate(token, token);
+    const isCommandLike =
+      /\s/.test(raw.trim()) &&
+      (raw.includes('${PLUGIN_ROOT}') ||
+        raw.includes('%PLUGIN_ROOT%') ||
+        raw.includes('./') ||
+        /(?:^|\s)(?:scripts|src|sidecars|rules)[/\\]/.test(raw));
+    if (isCommandLike) {
+      const tokens = extractPathsFromCommandString(raw);
+      if (tokens.length > 0) {
+        for (const token of tokens) {
+          checkCandidate(token, token);
+        }
+        continue;
       }
     }
+    checkCandidate(raw, raw);
   }
 
   // agy plugin.json convention: automatically mounts mcp_config.json, hooks.json, skills/, agents/, rules/, sidecars/
@@ -651,7 +678,8 @@ function discoverEntrypoints(repoRoot: string): Entrypoint[] {
             for (const match of cmd.matchAll(localPathRe)) {
               const rel = match[1];
               if (!rel) continue;
-              if (isFile(path.join(repoRoot, rel)) && !seenFiles.has(rel)) {
+              const absScript = path.resolve(repoRoot, rel);
+              if (isInsideRepo(repoRoot, absScript) && isFile(absScript) && !seenFiles.has(rel)) {
                 seenFiles.add(rel);
                 entrypoints.push({
                   file: rel,
@@ -1035,8 +1063,14 @@ function main(): void {
   }
 }
 
-const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : '';
-const currentPath = fileURLToPath(import.meta.url);
-if (invokedPath === currentPath) {
+const isDirectRun = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
+})();
+if (isDirectRun) {
   main();
 }

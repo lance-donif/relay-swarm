@@ -42,8 +42,8 @@ export function computeLubyLegBudget(
   baseBudgetUsd: number,
   maxBudgetUsd: number,
 ): number {
-  if (!Number.isSafeInteger(legIndex) || legIndex < 0) {
-    throw new RangeError(`legIndex must be a non-negative safe integer, got ${legIndex}.`);
+  if (!Number.isSafeInteger(legIndex) || legIndex < 0 || !Number.isSafeInteger(legIndex + 1)) {
+    throw new RangeError(`legIndex must be a non-negative safe integer < MAX_SAFE_INTEGER, got ${legIndex}.`);
   }
   if (!Number.isFinite(baseBudgetUsd) || baseBudgetUsd < 0) {
     throw new RangeError(`baseBudgetUsd must be a non-negative finite number, got ${baseBudgetUsd}.`);
@@ -65,8 +65,8 @@ export function computeLubyLegTimeout(
   baseTimeoutMs: number,
   maxTimeoutMs: number,
 ): number {
-  if (!Number.isSafeInteger(legIndex) || legIndex < 0) {
-    throw new RangeError(`legIndex must be a non-negative safe integer, got ${legIndex}.`);
+  if (!Number.isSafeInteger(legIndex) || legIndex < 0 || !Number.isSafeInteger(legIndex + 1)) {
+    throw new RangeError(`legIndex must be a non-negative safe integer < MAX_SAFE_INTEGER, got ${legIndex}.`);
   }
   if (!Number.isFinite(baseTimeoutMs) || baseTimeoutMs < 0) {
     throw new RangeError(`baseTimeoutMs must be a non-negative finite number, got ${baseTimeoutMs}.`);
@@ -156,7 +156,8 @@ export function computeDualEmaMetrics(
   judgeConfig?: Pick<JudgeConfig, "patienceSteps" | "minImprovementEpsilon" | "relativeEpsilon">,
 ): DualEmaMetrics {
   const cfg = resolveDualEmaConfig(emaConfig);
-  const windowSize = Math.max(1, judgeConfig?.patienceSteps ?? 3);
+  const rawPatience = judgeConfig?.patienceSteps;
+  const windowSize = Number.isFinite(rawPatience) ? Math.max(1, Math.floor(rawPatience as number)) : 3;
   const windowStart = Math.max(0, observations.length - windowSize);
   const baseEpsilon = judgeConfig?.minImprovementEpsilon ?? 0;
   const useRelativeEpsilon = judgeConfig?.relativeEpsilon === true;
@@ -275,7 +276,10 @@ export class DualEmaStallJudge implements JudgeBackend {
       };
     }
 
-    const minObs = Math.max(this.emaConfig.minObservations, config.minObservations);
+    const cfgMinObs = Number.isFinite(config.minObservations)
+      ? Math.max(0, Math.floor(config.minObservations))
+      : 0;
+    const minObs = Math.max(this.emaConfig.minObservations, cfgMinObs);
     if (observations.length < minObs) {
       return {
         verdict: "continue",

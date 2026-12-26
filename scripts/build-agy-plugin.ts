@@ -231,10 +231,16 @@ function resolveStagedImport(stagingRoot: string, fromFileRel: string, specifier
   } catch {
     return false;
   }
-  if (!path.extname(targetAbs)) {
+  for (const ext of RESOLVE_EXTENSIONS) {
+    const candidate = `${targetAbs}${ext}`;
+    if (isInsideDir(stagingRoot, candidate) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      return true;
+    }
+  }
+  if (fs.existsSync(targetAbs) && fs.statSync(targetAbs).isDirectory()) {
     for (const ext of RESOLVE_EXTENSIONS) {
-      const candidate = `${targetAbs}${ext}`;
-      if (isInsideDir(stagingRoot, candidate) && fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      const indexCandidate = path.join(targetAbs, `index${ext}`);
+      if (isInsideDir(stagingRoot, indexCandidate) && fs.existsSync(indexCandidate) && fs.statSync(indexCandidate).isFile()) {
         return true;
       }
     }
@@ -292,6 +298,12 @@ export function verifyStagingBundle(stagingDir: string): StagingVerificationResu
   for (const required of [...REQUIRED_FILES, 'package.json']) {
     if (!files.includes(required)) {
       throw new Error(`Missing required file in AGY staging bundle: ${required}`);
+    }
+  }
+  for (const reqDir of REQUIRED_DIRS) {
+    const prefix = `${reqDir}/`;
+    if (!files.some((f) => f.startsWith(prefix))) {
+      throw new Error(`Missing or empty required directory in AGY staging bundle: ${reqDir}`);
     }
   }
   for (const srcName of RUNTIME_SRC_FILES) {
@@ -361,6 +373,9 @@ export function buildAgyPlugin(options?: BuildAgyPluginOptions): StagingVerifica
   const repoRoot = path.resolve(options?.repoRoot ?? path.resolve(scriptDir, '..'));
   const outDir = path.resolve(options?.outDir ?? path.join(repoRoot, 'dist', 'agy-plugin', 'relay-swarm'));
 
+  if (outDir === path.dirname(outDir) || isInsideDir(outDir, repoRoot)) {
+    throw new Error(`Refusing to delete unsafe outDir (repo root, ancestor, or fs root): ${outDir}`);
+  }
   if (fs.existsSync(outDir)) {
     fs.rmSync(outDir, { recursive: true, force: true });
   }

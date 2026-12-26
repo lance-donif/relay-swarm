@@ -82,10 +82,19 @@ function runExec(
   encoding: 'utf8' | 'inherit',
 ): ReturnType<typeof spawnSync> {
   const isCmdShim = process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(spec.command);
-  return spawnSync(spec.command, [...spec.prefixArgs, ...args], {
-    ...(encoding === 'utf8' ? { encoding: 'utf8' as const } : { stdio: 'inherit' as const }),
-    ...(isCmdShim ? { shell: true } : {}),
-  });
+  const finalArgs = [...spec.prefixArgs, ...args];
+  if (isCmdShim) {
+    const quoteWin = (a: string) => (/[\s"&|<>^]/.test(a) ? `"${a.replace(/"/g, '""')}"` : a);
+    return spawnSync(quoteWin(spec.command), finalArgs.map(quoteWin), {
+      ...(encoding === 'utf8' ? { encoding: 'utf8' as const } : { stdio: 'inherit' as const }),
+      shell: true,
+    });
+  }
+  return spawnSync(
+    spec.command,
+    finalArgs,
+    encoding === 'utf8' ? { encoding: 'utf8' as const } : { stdio: 'inherit' as const },
+  );
 }
 
 function auditContractFile(repoRoot: string, relPath: string): ContractStats {
@@ -162,7 +171,7 @@ function main(): void {
     if (configRes.status === 0) {
       console.log('  lsc config: OK');
     } else {
-      const detail = `${configRes.stderr ?? ''}${configRes.stdout ?? ''}`.trim();
+      const detail = `${configRes.stderr ?? ''}${configRes.stdout ?? ''}${configRes.error?.message ?? ''}`.trim();
       console.error(`ERROR: lsc config exited ${configRes.status}${detail ? ` (${detail})` : ''}`);
       process.exit(configRes.status ?? 1);
     }
@@ -186,7 +195,7 @@ function main(): void {
   }
 
   console.log(
-    '==> STATUS: STATIC_AUDIT_ONLY (lsc CLI not found; run bun install to enable lsc config validation).',
+    '==> STATUS: STATIC_AUDIT_ONLY (lsc CLI not found; run npm install to enable lsc config validation).',
   );
 }
 

@@ -44,13 +44,14 @@ function runStep(name: string, command: string, args: string[]): StepResult {
 
 function main(): void {
   const nodeBin = resolveNodeBin();
+  const stripArgs = process.execArgv.includes('--experimental-strip-types')
+    ? ['--experimental-strip-types']
+    : [];
   const results: StepResult[] = [];
 
-  // Use process.execPath (the pinned Bun/Node binary running this script) rather than bare `bun`.
-  results.push(runStep('verify:quint', process.execPath, [join(REPO_ROOT, 'scripts', 'verify-quint.ts')]));
-  // z3-solver@5.5.0 must run under Node.js (Bun hits upstream worker_threads Emscripten assertions).
-  results.push(runStep('verify:z3', nodeBin, [join(REPO_ROOT, 'scripts', 'verify-z3.ts')]));
-  results.push(runStep('verify:lemmascript', process.execPath, [join(REPO_ROOT, 'scripts', 'verify-lemmascript.ts')]));
+  results.push(runStep('verify:quint', process.execPath, [...stripArgs, join(REPO_ROOT, 'scripts', 'verify-quint.ts')]));
+  results.push(runStep('verify:z3', nodeBin, [...stripArgs, join(REPO_ROOT, 'scripts', 'verify-z3.ts')]));
+  results.push(runStep('verify:lemmascript', process.execPath, [...stripArgs, join(REPO_ROOT, 'scripts', 'verify-lemmascript.ts')]));
 
   console.log('\n==> Formal Verification Stack Summary');
   let failures = 0;
@@ -59,7 +60,7 @@ function main(): void {
     console.log(`  [${r.status}] ${r.name} (exit=${r.exitCode}, ${r.durationMs}ms)`);
   }
   console.log(
-    '  Note: verify:lemmascript runs static/config audit only when no local proof backend is installed; Lean 4 (formal/RelaySwarmProofs.lean) is outside this Node/Bun script.',
+    '  Note: verify:lemmascript runs static/config audit only when no local proof backend is installed; Lean 4 (formal/RelaySwarmProofs.lean) is outside this Node script.',
   );
 
   if (failures > 0) {

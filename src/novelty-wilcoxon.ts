@@ -34,7 +34,7 @@ function normalizeText(text: string): string {
 
 function tokenize(normalized: string): string[] {
   if (normalized.length === 0) return [];
-  const wordMatches = normalized.match(/[a-z0-9_]+/g);
+  const wordMatches = normalized.match(/[\p{L}\p{N}_]+/gu);
   if (wordMatches && wordMatches.length > 0) {
     return wordMatches;
   }
@@ -534,6 +534,9 @@ export class WilcoxonPruner implements PairwisePruner {
         const correction = this.continuityCorrection ? 0.5 : 0;
         const z = (wPlus - mean - correction) / Math.sqrt(variance);
         rawPValue = normalUpperTail(z);
+        if (nEffective <= 20) {
+          rawPValue = Math.max(rawPValue, 1 / Math.pow(2, nEffective));
+        }
       }
     }
 

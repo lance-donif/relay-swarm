@@ -1,8 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" && pwd)"
 HOOK_SCRIPT="${SCRIPT_DIR}/relay-hook.mjs"
+
+if [ ! -f "$HOOK_SCRIPT" ]; then
+  printf '{}\n'
+  exit 0
+fi
 
 if command -v node >/dev/null 2>&1; then
   exec node "$HOOK_SCRIPT" "$@"

@@ -5,11 +5,12 @@
  * runs src/mcp-server.ts directly in-process on Node >= 23.6, and
  * re-execs Node 22.6-23.5 with --experimental-strip-types.
  */
+import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-const UNEXPANDED_VAR_RE = /\$\{[^}]+\}|%[^%]+%/;
+const UNEXPANDED_VAR_RE = /\$\{[A-Za-z_][A-Za-z0-9_]*\}|%[A-Za-z_][A-Za-z0-9_()]*%/;
 const DATA_DIR_ENV_KEYS = new Set(['RELAY_SWARM_DATA_DIR', 'PLUGIN_DATA']);
 
 function sanitizeDataDirEnv(env = process.env) {
@@ -42,9 +43,15 @@ function runChildAndExit(command, args) {
     env: process.env,
   });
 
+  let childExited = false;
+  child.on('exit', () => {
+    childExited = true;
+  });
   const forwardSignal = (signal) => {
     try {
-      if (!child.killed) child.kill(signal);
+      if (!childExited && child.exitCode === null && child.signalCode === null) {
+        child.kill(signal);
+      }
     } catch {
       // Child already exited.
     }
@@ -59,7 +66,7 @@ function runChildAndExit(command, args) {
 
   child.on('close', (code, signal) => {
     if (signal) {
-      process.exit(1);
+      process.exit(128 + (os.constants.signals[signal] ?? 0));
     }
     process.exit(code ?? 0);
   });

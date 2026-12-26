@@ -25,7 +25,7 @@ function main(): void {
   const seed = process.env.QUINT_SEED?.trim();
 
   if (!existsSync(quintCli)) {
-    console.error(`ERROR: Quint CLI not found at ${quintCli}. Run bun install first.`);
+    console.error(`ERROR: Quint CLI not found at ${quintCli}. Run npm install first.`);
     process.exit(1);
   }
   if (!existsSync(specPath)) {

@@ -698,6 +698,7 @@ export function createDashboardStateTracker(
       debounceTimer = null;
       refreshIfChanged();
     }, WATCH_DEBOUNCE_MS);
+    debounceTimer.unref?.();
   };
 
   const tryWatch = (
@@ -714,7 +715,9 @@ export function createDashboardStateTracker(
         }
       });
       watcher.on('error', () => {
-        activeWatchers.delete(key);
+        if (activeWatchers.get(key) === watcher) {
+          activeWatchers.delete(key);
+        }
         try {
           watcher.close();
         } catch {
@@ -929,6 +932,16 @@ export async function startDashboardServer(
     }
 
     if (pathname === '/api/stream') {
+      if (isClosed) {
+        res.writeHead(503, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'no-store',
+        });
+        res.end('503 Server Closing\n');
+        return;
+      }
+      tracker.refreshIfChanged();
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'X-Content-Type-Options': 'nosniff',

@@ -212,8 +212,7 @@ export class HeuristicStallJudge implements JudgeBackend {
  */
 function extractBalancedObjects(text: string): Array<{ text: string; endIndex: number }> {
   const candidates: Array<{ text: string; endIndex: number }> = [];
-  let depth = 0;
-  let start = -1;
+  const openStack: number[] = [];
   let inString = false;
   let escaped = false;
 
@@ -231,17 +230,13 @@ function extractBalancedObjects(text: string): Array<{ text: string; endIndex: n
     }
 
     if (ch === '"') {
-      if (depth > 0) inString = true;
+      if (openStack.length > 0) inString = true;
     } else if (ch === "{") {
-      if (depth === 0) start = i;
-      depth += 1;
+      openStack.push(i);
     } else if (ch === "}") {
-      if (depth > 0) {
-        depth -= 1;
-        if (depth === 0 && start !== -1) {
-          candidates.push({ text: text.slice(start, i + 1), endIndex: i + 1 });
-          start = -1;
-        }
+      const start = openStack.pop();
+      if (start !== undefined) {
+        candidates.push({ text: text.slice(start, i + 1), endIndex: i + 1 });
       }
     }
   }
@@ -482,7 +477,9 @@ function truncatePromptUtf8(prompt: string, maxBytes: number): string {
 function killProcessGroup(
   child: ChildProcessByStdio<Writable, Readable, Readable>,
 ): void {
-  void terminateProcessTree(child, "SIGKILL");
+  void terminateProcessTree(child, "SIGKILL").then((diag) => {
+    if (diag) process.stderr.write(`[judge] process termination warning: ${diag}\n`);
+  });
 }
 
 function invokeCliPrompt(
@@ -509,15 +506,22 @@ function invokeCliPrompt(
       ...(spawnEnv ? { env: spawnEnv } : {}),
     });
 
+    const MAX_CLI_OUTPUT_BYTES = 1024 * 1024;
     const stdoutChunks: Buffer[] = [];
     const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
 
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
       killProcessGroup(child);
       reject(new Error(`CLI judge timed out after ${timeoutMs}ms (${command}).`));
     }, timeoutMs);
+    timer.unref?.();
 
     const finish = (cb: () => void): void => {
       if (settled) return;
@@ -527,11 +531,23 @@ function invokeCliPrompt(
     };
 
     child.stdout.on("data", (chunk: Buffer | string) => {
-      stdoutChunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+      const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      if (stdoutBytes >= MAX_CLI_OUTPUT_BYTES) return;
+      const slice = stdoutBytes + buf.byteLength > MAX_CLI_OUTPUT_BYTES
+        ? buf.subarray(0, MAX_CLI_OUTPUT_BYTES - stdoutBytes)
+        : buf;
+      stdoutChunks.push(slice);
+      stdoutBytes += slice.byteLength;
     });
 
     child.stderr.on("data", (chunk: Buffer | string) => {
-      stderrChunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+      const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      if (stderrBytes >= MAX_CLI_OUTPUT_BYTES) return;
+      const slice = stderrBytes + buf.byteLength > MAX_CLI_OUTPUT_BYTES
+        ? buf.subarray(0, MAX_CLI_OUTPUT_BYTES - stderrBytes)
+        : buf;
+      stderrChunks.push(slice);
+      stderrBytes += slice.byteLength;
     });
 
     child.stdin.on("error", () => {
